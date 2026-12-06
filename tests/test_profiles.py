@@ -20,12 +20,19 @@ def test_alias_picks_best_qualifying_model_then_fastest():
     assert resolve("code", installed, saved) == "b"  # c is fastest but failed coding
     assert resolve("fast", installed, saved) == "c"  # coding is irrelevant to "fast"; equal scores, c quickest
 
-def test_alias_ranks_by_score_before_speed():
+def test_fast_prefers_latency_after_capability_gate_but_code_prefers_evidence():
     saved = {
-        "slow-strong": {"suite_version": profiles.PROFILE_SUITE_VERSION, "categories": {"basic": 1.0, "instruction": 1.0}, "median_seconds": 30.0},
-        "fast-weak": {"suite_version": profiles.PROFILE_SUITE_VERSION, "categories": {"basic": 0.8, "instruction": 0.8}, "median_seconds": 1.0},
+        "slow-strong": {"suite_version": profiles.PROFILE_SUITE_VERSION, "categories": {"basic": 1.0, "instruction": 1.0, "tools": 1.0, "safety": 1.0, "coding": 1.0}, "median_seconds": 30.0},
+        "fast-weak": {"suite_version": profiles.PROFILE_SUITE_VERSION, "categories": {"basic": 0.8, "instruction": 0.8, "tools": 0.8, "safety": 0.8, "coding": 0.8}, "median_seconds": 1.0},
     }
-    assert resolve("fast", ["slow-strong", "fast-weak"], saved) == "slow-strong"
+    assert resolve("fast", ["slow-strong", "fast-weak"], saved) == "fast-weak"
+    assert resolve("code", ["slow-strong", "fast-weak"], saved) == "slow-strong"
+
+
+def test_fast_needs_a_second_current_qualified_profile_to_pick_another_model():
+    assert resolve("fast", ["only"], {"only": GOOD}) == "only"
+    older = {**FAST_GOOD, "suite_version": profiles.PROFILE_SUITE_VERSION - 1}
+    assert resolve("fast", ["only", "older"], {"only": GOOD, "older": older}) == "only"
 
 
 def test_alias_never_returns_unprofiled_or_uninstalled_models():

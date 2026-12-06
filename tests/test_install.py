@@ -4,9 +4,14 @@ import json
 import os
 import shlex
 import subprocess
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+
+from hamllm import profiles
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "install.sh"
 
@@ -71,6 +76,35 @@ def zed_backups(env):
     return list(zed_settings(env).parent.glob("settings.json.hamllm-backup-*"))
 
 
+@contextmanager
+def reachable_ollama():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/version":
+                payload = {"version": "0.40.3"}
+            elif self.path == "/api/tags":
+                payload = {"models": [{"name": "gpt-oss:20b", "digest": "sha-1"}]}
+            else:
+                payload = None
+            self.send_response(200 if payload is not None else 404)
+            self.end_headers()
+            if payload is not None:
+                self.wfile.write(json.dumps(payload).encode())
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 def test_dry_run_changes_nothing(env):
     out = install(env, "--dry-run", "--instructions").stdout
     assert "claude mcp add" in out and "codex mcp add" in out
@@ -103,6 +137,39 @@ def test_install_writes_a_working_launcher_and_registers_both_clients(env):
         "args": ["mcp"],
         "env": {"HAMLLM_MODEL": "code", "HAMLLM_HOST": env["HAMLLM_HOST"]},
     }
+
+
+@pytest.mark.parametrize("model", ["fast", "code"])
+@pytest.mark.parametrize("outdated", [False, True])
+def test_reachable_ollama_with_no_current_alias_profile_fails_install(env, outdated, model):
+    if outdated:
+        state = Path(env["HAMLLM_STATE_DIR"])
+        state.mkdir()
+        (state / "profiles.json").write_text(json.dumps({"gpt-oss:20b": {
+            "suite_version": profiles.PROFILE_SUITE_VERSION - 1,
+            "digest": "sha-1",
+            "categories": {"basic": 1.0, "instruction": 1.0, "tools": 1.0, "safety": 1.0, "coding": 1.0},
+        }}))
+    with reachable_ollama() as host:
+        result = install({**env, "HAMLLM_HOST": host, "HAMLLM_MCP_MODEL": model}, "--claude", check=False)
+    assert result.returncode == 1
+    assert f"MCP model {model} cannot resolve" in result.stdout
+    assert "hamllm eval --save" in result.stdout
+    assert "installation incomplete" in result.stderr
+    assert any(c.startswith("claude mcp add") for c in calls(env))
+
+
+def test_reachable_ollama_with_current_alias_profile_passes_install(env):
+    state = Path(env["HAMLLM_STATE_DIR"])
+    state.mkdir()
+    (state / "profiles.json").write_text(json.dumps({"gpt-oss:20b": {
+        "suite_version": profiles.PROFILE_SUITE_VERSION,
+        "digest": "sha-1",
+        "categories": {"basic": 1.0, "instruction": 1.0, "tools": 1.0, "safety": 1.0, "coding": 1.0},
+    }}))
+    with reachable_ollama() as host:
+        result = install({**env, "HAMLLM_HOST": host}, "--claude")
+    assert "PASS  MCP model code resolves" in result.stdout
 
 
 def test_reinstall_is_idempotent_and_removes_before_adding(env):

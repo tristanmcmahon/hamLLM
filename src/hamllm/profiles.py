@@ -93,11 +93,9 @@ def _valid_profile(profile: Any) -> bool:
     if ready is not None and not isinstance(ready, bool):
         return False
     suite_version = profile.get("suite_version")
-    if suite_version is not None and (
-        isinstance(suite_version, bool) or not isinstance(suite_version, int) or suite_version < 1
-    ):
-        return False
-    return True
+    return suite_version is None or (
+        isinstance(suite_version, int) and not isinstance(suite_version, bool) and suite_version >= 1
+    )
 
 
 def load(path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -218,4 +216,11 @@ def resolve(
             f"no installed model has passed {', '.join(required)} at {threshold:.0%}; "
             f"run `hamllm eval --save --model TAG` to profile one (stale digest or older-suite profiles are ignored)"
         )
-    return min(candidates, key=lambda item: (*_score(item[1], required), item[0]))[0]
+
+    def rank(item: tuple[str, dict[str, Any]]) -> tuple[float, float, str]:
+        evidence, latency = _score(item[1], required)
+        # Fast work has already cleared its capability gate: prefer the lowest
+        # measured latency. Other aliases prioritise the strongest evidence.
+        return (latency, evidence, item[0]) if name == "fast" else (evidence, latency, item[0])
+
+    return min(candidates, key=rank)[0]

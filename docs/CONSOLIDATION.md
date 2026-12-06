@@ -32,7 +32,7 @@ The goal is fewer duplicated runtimes without turning unrelated applications int
 
 ### Capability layer (0.2.1)
 
-`hamllm eval --save` records per-category pass rates and latency per model; aliases (`fast`, `tools`, `code`) resolve only to installed models that passed and use only relevant-category latency as the speed tie-break. `hamllm mcp` exposes read-only `ask_local` and `local_models` to Zed, Claude Code and Codex with a fixed context window, output cap, serialized cancellable GPU work and a shorter MCP-specific keep-alive. `hamllm.agent` and `hamllm.ollama` keep their import paths for Gwen's pinned submodule.
+`hamllm eval --save` records per-category pass rates and latency per model; aliases (`fast`, `tools`, `code`) resolve only to installed models that passed. `fast` prioritizes latency across its required categories; `tools` and `code` prioritize evidence strength and use relevant-category latency as the tie-break. `hamllm mcp` exposes read-only `ask_local` and `local_models` to Zed, Claude Code and Codex with a fixed context window, output cap, serialized cancellable GPU work and a shorter MCP-specific keep-alive. `hamllm.agent` and `hamllm.ollama` keep their import paths for Gwen's pinned submodule.
 
 ### Bounded agent core
 

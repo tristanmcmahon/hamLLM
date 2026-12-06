@@ -193,6 +193,24 @@ if [ "$DO_MCP" = 1 ]; then
     out="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
                           '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | "$BIN" mcp)"
     case "$out" in *ask_local*) say "OK: MCP server answers and offers ask_local." ;; *) echo "ERROR: MCP smoke test failed: $out" >&2; exit 1 ;; esac
+
+    # Protocol discovery alone does not prove the registered model can run.
+    # In particular, a new eval suite makes saved alias profiles outdated.
+    health_json="$("$BIN" doctor --model "$MCP_MODEL" --json)" || true
+    health_state="$(printf '%s' "$health_json" | "$PY" -c '
+import json, sys
+health = json.load(sys.stdin)
+print("ready" if health["healthy"] else "offline" if "ollama_version" not in health else "unresolved")
+')"
+    case "$health_state" in
+      ready) say "PASS  MCP model $MCP_MODEL resolves to a current installed model." ;;
+      offline) say "WARN: Ollama unavailable; cannot check MCP model $MCP_MODEL yet." ;;
+      unresolved)
+        reason="$("$BIN" resolve "$MCP_MODEL" 2>&1)" || true
+        say "ERROR: MCP model $MCP_MODEL cannot resolve: $reason"
+        failed+=("MCP model $MCP_MODEL")
+        ;;
+    esac
   fi
 fi
 
@@ -211,7 +229,7 @@ if [ "$DO_INSTRUCTIONS" = 1 ]; then
 fi
 
 if [ "${#failed[@]}" -gt 0 ]; then
-  echo "ERROR: could not register with: ${failed[*]} (everything else was installed)." >&2
+  echo "ERROR: installation incomplete: ${failed[*]} (other steps were installed)." >&2
   exit 1
 fi
 
