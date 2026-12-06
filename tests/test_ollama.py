@@ -156,9 +156,8 @@ def test_cancellable_generate_closes_stream_when_cancelled():
         {"response": "second", "done": False},
     ])
     checks = iter([False, False, True])
-    with patch("urllib.request.urlopen", return_value=response):
-        with pytest.raises(OllamaCancelled):
-            OllamaClient("http://localhost:11434").generate(
-                "m", "hi", cancelled=lambda: next(checks)
-            )
+    with patch("urllib.request.urlopen", return_value=response), pytest.raises(OllamaCancelled):
+        OllamaClient("http://localhost:11434").generate(
+            "m", "hi", cancelled=lambda: next(checks)
+        )
     assert response.closed

@@ -94,7 +94,7 @@ Recommended: 1 plus 2 for the few repetitive jobs. Set `HAMLLM_USAGE_LOG` to opt
 2. **Cancellation transport: done.** MCP GPU work is serialized through one worker. Cancellable Ollama generations use the streaming HTTP response internally so a cancellation notification can close the request; client-facing tool results are still returned as complete values, not incrementally streamed.
 3. **Approver errors and tool classification: done.** An approver that raises is a denial, and every declared agent tool must be explicitly classified observational/mutating/executing with no overlap.
 4. **Boundaries: held.** The MCP server is stdio-only, read-only, and talks only to the configured Ollama host. Aliases require current qualifying profiles; non-default explicit tags require a current fully-ready profile. The configured default remains an operator-controlled escape hatch.
-5. **Performance measurement: done.** Profiles record true overall and per-category median latency, alias tie-breaking uses only relevant categories, MCP keep-alive defaults to 5m, and optional prompt-free usage telemetry is available.
+5. **Performance measurement: done.** Profiles record true overall and per-category median latency. `fast` picks the lowest latency among currently qualified models; `tools` and `code` rank evidence first and use relevant-category latency as a tie-break. MCP keep-alive defaults to 5m, and optional prompt-free usage telemetry is available.
 
 Evals deliberately leave temperature at the model default, so `--repeats` measures realistic variance.
 
