@@ -50,6 +50,7 @@ fi
         "PREFIX": str(home / ".local"),
         "STUB_LOG": str(tmp_path / "calls.log"),
         "HAMLLM_HOST": "http://127.0.0.1:9",  # nothing listens: doctor must only warn
+        "OLLAMA_HOST": "http://127.0.0.1:9",  # an empty HAMLLM_HOST falls back to this, never to the live host
         "HAMLLM_STATE_DIR": str(tmp_path / "state"),
     }
 
