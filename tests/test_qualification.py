@@ -157,7 +157,7 @@ class RunTests(unittest.TestCase):
     def test_empty_and_malformed_outputs_fail(self):
         for bad in ("", "not json", "{}"):
             with self.subTest(bad=bad):
-                report = run(make_client(lambda *a, **k: bad), attempts=1)
+                report = run(make_client(lambda *a, bad=bad, **k: bad), attempts=1)
                 self.assertFalse(report["qualified"])
                 self.assertFalse(report["results"][0]["passed"])
 
