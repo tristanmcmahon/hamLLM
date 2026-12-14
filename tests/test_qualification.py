@@ -189,7 +189,7 @@ class RunTests(unittest.TestCase):
                 raise OllamaCancelled("request cancelled")
             return GOOD
 
-        report = run(make_client(generate), attempts=1, timeout=2.0, clock=lambda: now[0])
+        report = run(make_client(generate, timeout=2.0), attempts=1, timeout=2.0, clock=lambda: now[0])
         self.assertFalse(report["qualified"])
         self.assertEqual(report["results"][0]["reason"], "timeout")
 
@@ -200,7 +200,7 @@ class RunTests(unittest.TestCase):
             now[0] += 9.0
             return GOOD
 
-        report = run(make_client(generate), attempts=1, timeout=2.0, clock=lambda: now[0])
+        report = run(make_client(generate, timeout=2.0), attempts=1, timeout=2.0, clock=lambda: now[0])
         self.assertEqual(report["results"][0]["reason"], "timeout")
 
     def test_admission_withdrawn_mid_generation_cancels(self):
