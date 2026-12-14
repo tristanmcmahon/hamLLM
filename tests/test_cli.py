@@ -1,4 +1,5 @@
 import io
+import json
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import MagicMock, patch
@@ -37,6 +38,72 @@ class CliTests(unittest.TestCase):
             result = cli.main(["doctor", "--model", "gpt-oss:20b"])
         self.assertEqual(result, 1)
         self.assertIn("not an installed model", output.getvalue())
+
+
+class QualifyCliTests(unittest.TestCase):
+    GOOD = '{"label": "positive", "confidence": 0.9}'
+
+    def stub(self, client_type):
+        client = client_type.return_value
+        client.host = "http://127.0.0.1:11434"
+        client.timeout = 120.0
+        client.installed.return_value = {"m:1": "sha"}
+        client.capabilities.return_value = ["completion"]
+        client.generate.return_value = self.GOOD
+        return client
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), patch("sys.stderr", err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_listed_in_help(self):
+        self.assertIn("qualify", cli.build_parser().format_help())
+
+    @patch("hamllm.cli.OllamaClient")
+    def test_fails_closed_without_admission_probe(self, client_type):
+        client = self.stub(client_type)
+        code, out, err = self.run_cli(["qualify", "--model", "m:1", "--task", "classify"])
+        self.assertEqual(code, 3)
+        self.assertIn("no admission probe", err)
+        client.generate.assert_not_called()
+        client.installed.assert_not_called()
+
+    @patch("hamllm.cli.OllamaClient")
+    def test_refuses_alias(self, client_type):
+        client = self.stub(client_type)
+        code, _, err = self.run_cli(["qualify", "--model", "code", "--task", "classify"])
+        self.assertEqual(code, 3)
+        self.assertIn("exact model tag", err)
+        client.generate.assert_not_called()
+
+    @patch("hamllm.cli.admission_probe")
+    @patch("hamllm.cli.OllamaClient")
+    def test_reports_json_with_mocked_probe(self, client_type, probe):
+        from hamllm.qualification import AdmissionDecision
+
+        self.stub(client_type)
+        probe.return_value = lambda: AdmissionDecision(True, True, True, "idle")
+        code, out, _ = self.run_cli(["qualify", "--model", "m:1", "--task", "classify", "--attempts", "1", "--json"])
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertTrue(report["qualified"])
+        self.assertEqual(report["digest"], "sha")
+        self.assertIsNone(report["usage"])
+        self.assertEqual(client_type.call_args.args[1], 120.0)
+
+    @patch("hamllm.cli.admission_probe")
+    @patch("hamllm.cli.OllamaClient")
+    def test_failed_output_exits_nonzero(self, client_type, probe):
+        from hamllm.qualification import AdmissionDecision
+
+        self.stub(client_type).generate.return_value = ""
+        probe.return_value = lambda: AdmissionDecision(True, True, True, "idle")
+        code, out, _ = self.run_cli(["qualify", "--model", "m:1", "--task", "classify", "--attempts", "1"])
+        self.assertEqual(code, 1)
+        self.assertIn("NOT QUALIFIED", out)
+        self.assertIn("empty output", out)
 
 
 class DoctorAliasTests(unittest.TestCase):

@@ -263,6 +263,51 @@ def evaluate(args: argparse.Namespace) -> int:
     return 0 if any(r["ready"] for r in results) else 1
 
 
+def admission_probe():
+    """The host gaming/resource admission probe, or None while none is integrated.
+
+    hamLLM has no reliable probe yet, so `qualify` fails closed. An integration must
+    return a callable producing `qualification.AdmissionDecision` (see docs/QUALIFICATION.md).
+    """
+    return None
+
+
+def qualify_model(args: argparse.Namespace) -> int:
+    from . import qualification
+
+    if args.model == profiles.DEFAULT_ALIAS or args.model in profiles.ALIASES:
+        print("REFUSED  qualification needs an exact model tag, not an alias", file=sys.stderr)
+        return 3
+    timeout = args.timeout if args.timeout is not None else qualification.DEFAULT_TIMEOUT_SECONDS
+    client =OllamaClient(args.host, timeout)
+    try:
+        report = qualification.qualify(
+            client,
+            args.model,
+            args.task,
+            admission=admission_probe(),
+            attempts=args.attempts,
+            timeout=timeout,
+            num_ctx=args.num_ctx if args.num_ctx is not None else qualification.DEFAULT_NUM_CTX,
+            num_predict=args.num_predict,
+        )
+    except qualification.QualificationError as exc:
+        print(f"REFUSED  {exc}", file=sys.stderr)
+        return 3
+    if args.json:
+        print(json.dumps(report))
+    else:
+        print(
+            f"{'QUALIFIED' if report['qualified'] else 'NOT QUALIFIED'}  {report['model']} "
+            f"({report['digest']}) task={report['task_class']} "
+            f"{report['passed']}/{report['attempts_run']} median={report['median_seconds']}s"
+        )
+        for number, item in enumerate(report["results"], 1):
+            print(f"  attempt {number}: {'PASS' if item['passed'] else 'FAIL'}  {item['reason'] or ''}")
+        print(report["usage_note"])
+    return 0 if report["qualified"] else 1
+
+
 def mcp_server(args: argparse.Namespace) -> int:
     from .mcp import Server, serve
 
@@ -354,6 +399,17 @@ def build_parser() -> argparse.ArgumentParser:
     resolve.add_argument("name", help="tag or alias: " + ", ".join([profiles.DEFAULT_ALIAS, *profiles.ALIASES]))
     resolve.add_argument("--threshold", type=_probability, default=profiles.DEFAULT_THRESHOLD)
     resolve.set_defaults(handler=resolve_model)
+
+    qualify = commands.add_parser(
+        "qualify",
+        parents=[common],
+        help="bounded local-only qualification of one exact model tag for one task class",
+    )
+    qualify.add_argument("--task", required=True, help="task class: classify, extract")
+    qualify.add_argument("--attempts", type=_positive_int, default=3, help="attempts, at most 5")
+    qualify.add_argument("--num-predict", type=_positive_int, default=256, help="output token cap")
+    qualify.add_argument("--json", action="store_true")
+    qualify.set_defaults(handler=qualify_model)
 
     serve = commands.add_parser(
         "mcp", parents=[common], help="serve local models to MCP clients over stdio"
