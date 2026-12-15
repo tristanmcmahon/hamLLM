@@ -35,7 +35,7 @@ def function(name, description, props):
 RANGE = {"path":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"}}
 TOOLS = [
     function("read_file","Read numbered lines of an allowed file.",RANGE),
-    function("search","Find literal text in one allowed file; returns matching line numbers, not edit authority.",{"path":{"type":"string"},"query":{"type":"string"}}),
+    function("search","Find literal text in a readable Python file; use an empty path to search the bounded historical workspace. Returns paths and line numbers, not edit authority.",{"path":{"type":"string"},"query":{"type":"string"}}),
     function("replace_lines","Replace a previously read range with literal text.",dict(RANGE,text={"type":"string"})),
     function("run_test","Run immutable target tests.",{}),
     function("show_diff","Inspect changes against the original tree.",{}),
@@ -45,6 +45,9 @@ NAMES = dict(read_file="read",replace_lines="edit",run_test="test",show_diff="di
 INSTRUCTIONS = """Fix the failing historical Python tests using the supplied tools.
 Read source and tests before editing. Only writable paths may change.
 Use search(path, query) to locate symbols or relevant lines, then read_file to inspect the range.
+An empty search path searches readable Python files in the historical workspace.
+Related Python files are read-only unless explicitly named writable.
+Edits are checked for valid Python before application; preserve the existing indentation.
 Use only the declared tools. A rejected call is feedback, not permission to improvise new tools.
 Read a range before editing it; re-read after each edit. Line numbers are
 1-based and inclusive. Insert before N with start=N,end=N-1.
@@ -84,20 +87,96 @@ def extract(mode, content, calls):
     except w.Rejected:
         return {"tool":"rejected","reason":"Invalid arguments for "+name+". Use the declared schema."}
 
+MAX_SEARCH_FILES = 200
+MAX_SEARCH_BYTES = 4_000_000
+
+class CheckedWorkshop(w.Workshop):
+    """Read related source in the disposable tree; write only original allowlist."""
+
+    def __init__(self, root, task):
+        super().__init__(root,task)
+        for path in root.rglob("*.py"):
+            rel=path.relative_to(root).as_posix()
+            if any(part.startswith(".") for part in Path(rel).parts):
+                continue
+            try:
+                p=w.checked_read_path(root,rel,{rel})
+                if p.is_file() and p.stat().st_size<=v2.MAX_FILE:
+                    self.readable.add(rel)
+            except (OSError,ValueError):
+                continue
+
+    def edit(self,name,start,end,text):
+        p=v2.safe_path(self.root,name,self.writable)
+        cur=v2.source(self.root,name,self.writable)
+        lines=cur.splitlines(keepends=True)
+        if not 1<=start<=len(lines)+1 or not start-1<=end<=len(lines):
+            raise w.Rejected("invalid_line_range")
+        view=self.views.get(name)
+        if view is None or view[0]!=v2.digest(cur.encode()):
+            raise w.Rejected("read_current_source_first")
+        lo,hi=view[1:]
+        if start<lo or end>hi or start>hi+1:
+            raise w.Rejected("read_requested_range_first")
+        if len(text.encode())>16000 or "\x00" in text:
+            raise w.Rejected("replacement_too_large_or_invalid")
+        # The API replaces whole lines. A model need not remember the final
+        # newline when there is still a following line, or an existing EOL.
+        if text and not text.endswith(("\n","\r")) and (
+                end<len(lines) or (end>=start and lines[end-1].endswith(("\n","\r")))):
+            text+="\n"
+        candidate="".join(lines[:start-1])+text+"".join(lines[end:])
+        if len(candidate.encode())>v2.MAX_FILE:
+            raise w.Rejected("empty_or_oversize_edit")
+        try:
+            compile(candidate,name,"exec",dont_inherit=True)
+        except SyntaxError as exc:
+            raise w.Rejected(f"syntax_rejected: {exc.msg} at line {exc.lineno}; "
+                             f"source: {(exc.text or '').strip()[:100]}") from None
+        result=super().edit(name,start,end,text)
+        return result+" Python syntax checked."
+
 def search_file(ws,path,query):
-    p=w.checked_read_path(ws.root,path,ws.readable)
-    if p.exists() and p.stat().st_size>v2.MAX_FILE:
-        raise w.Rejected("source_too_large")
-    text=p.read_bytes().decode("utf-8") if p.exists() else ""
+    if not path or path==".":
+        paths=sorted(ws.readable,key=lambda p:(p not in ws.writable,p))
+    else:
+        paths=[path]
     hits=[]
     count=0
-    for i,line in enumerate(text.splitlines(),1):
-        if query in line:
-            count+=1
-            if len(hits)<20:
-                hits.append(f"{i}: {line[:240]}")
-    # Search must not establish a fresh read view or permit edits.
-    return f"{count} literal matches in {path}. Read the relevant range before editing.\n"+"\n".join(hits)
+    scanned=0
+    used=0
+    incomplete=False
+    for name in paths:
+        if scanned>=MAX_SEARCH_FILES:
+            incomplete=True
+            break
+        p=w.checked_read_path(ws.root,name,ws.readable)
+        size=p.stat().st_size if p.exists() else 0
+        if size>v2.MAX_FILE:
+            if len(paths)==1:
+                raise w.Rejected("source_too_large")
+            incomplete=True
+            continue
+        if used+size>MAX_SEARCH_BYTES:
+            incomplete=True
+            break
+        try:
+            text=p.read_bytes().decode("utf-8") if p.exists() else ""
+        except UnicodeError:
+            if len(paths)==1:
+                raise w.Rejected("source_not_utf8")
+            incomplete=True
+            continue
+        scanned+=1
+        used+=size
+        for i,line in enumerate(text.splitlines(),1):
+            if query in line:
+                count+=1
+                if len(hits)<20:
+                    hits.append(f"{name}:{i}: {line[:240]}")
+    scope=path or "historical workspace"
+    suffix=" Search limited; narrow your query." if incomplete or count>len(hits) else ""
+    return f"{count} literal matches in {scope} ({scanned} files scanned). Read the relevant range before editing.{suffix}\n"+"\n".join(hits)
 
 class Session:
     def __init__(self, model, initial, raw):
@@ -170,7 +249,7 @@ def trial(task, model, client, regressions, raw):
     root = tasks._prepared(task)
     trace = []
     try:
-        ws = w.Workshop(root,task)
+        ws = CheckedWorkshop(root,task)
         initial = (INSTRUCTIONS+"\nWritable paths: "+json.dumps(sorted(ws.writable))+
                    "\nRead-only tests: "+json.dumps(task["tests"])+
                    "\nInitial failure:\n"+task["before"]["tail"][-1800:]+
@@ -246,11 +325,11 @@ def trial(task, model, client, regressions, raw):
                     row["status"]="ok"
             except (ValueError,UnicodeError) as exc:
                 reason=str(exc)
-                row["status"]=reason[:120]
-                if reason in ("out_of_scope","unsafe_path"):
+                row["status"]="syntax_rejected" if reason.startswith("syntax_rejected:") else reason[:120]
+                if reason=="unsafe_path" or (reason=="out_of_scope" and tool=="edit"):
                     status=reason
                     break
-                result="Rejected: "+reason[:120]+". No change applied."
+                result="Rejected: "+reason[:240]+". No change applied."
             session.observe(calls,result+"\nRemaining edits: "+str(w.EDITS-ws.edits)+
                             "; test calls: "+str(w.TESTS-ws.tests)+
                             "; turns: "+str(TURNS-turn))
@@ -329,7 +408,19 @@ def self_test():
     with tempfile.TemporaryDirectory() as td:
         root=Path(td)
         (root/"mod.py").write_text("encode = 1\nother = 2\nencode = 3\n")
-        ws=w.Workshop(root,{"src":["mod.py"],"tests":[]})
+        (root/"related.py").write_text("encode = 4\n")
+        ws=CheckedWorkshop(root,{"src":["mod.py"],"tests":[]})
+        assert "3 literal matches" in search_file(ws,"","encode")
+        assert "related.py:1:" in search_file(ws,"","encode")
+        assert "1: encode = 4" in ws.read("related.py",1,1)
+        try:
+            ws.edit("related.py",1,1,"encode = 9")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("related source became writable")
+        assert (root/"related.py").read_text()=="encode = 4\n"
+        ws.views.clear()
         assert "2 literal matches" in search_file(ws,"mod.py","encode")
         assert "3: encode = 3" in search_file(ws,"mod.py","encode")
         assert not ws.views
@@ -339,7 +430,23 @@ def self_test():
             pass
         else:
             raise AssertionError("out-of-scope search accepted")
-    print("adapted transport and scoped search offline controls passed",flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        root=Path(td)
+        p=root/"mod.py"
+        original="def f():\n    x = 1\n    return x\n\ndef g():\n    return 3\n"
+        p.write_text(original)
+        ws=CheckedWorkshop(root,{"src":["mod.py"],"tests":[]})
+        ws.read("mod.py",1,6)
+        try:
+            ws.edit("mod.py",3,3,"        return x")
+        except w.Rejected as exc:
+            assert str(exc).startswith("syntax_rejected:")
+        else:
+            raise AssertionError("syntax-invalid edit applied")
+        assert p.read_text()==original and ws.edits==0
+        ws.edit("mod.py",3,3,"    return x + 1")
+        assert p.read_text()=="def f():\n    x = 1\n    return x + 1\n\ndef g():\n    return 3\n"
+    print("adapted transport, scoped search, syntax and line-boundary controls passed",flush=True)
 
 def main():
     p=argparse.ArgumentParser()
