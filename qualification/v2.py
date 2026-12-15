@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import fcntl
 import hashlib
 import json
@@ -26,7 +27,7 @@ PROFILES = {
     "gpt-oss:20b": {"num_ctx": 24576, "num_predict": 10000, "think": "low"},
 }
 MODES = ("A", "B", "C")
-PROMPT_LIMIT = 12000  # UTF-8 bytes, conservative input headroom for both profiles
+PROMPT_LIMIT = 32000  # UTF-8 byte cap; actual model tokenisation varies
 MAX_FILE = 65536
 MAX_EDITS = 12
 MAX_ANSWER = 65536
@@ -208,7 +209,10 @@ def isolated_test(work, test_paths):
                "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp",
                "--setenv", "PYTHONDONTWRITEBYTECODE", "1"]
         if Path("/run/current-system/sw").is_dir():
-            cmd += ["--ro-bind", "/run/current-system/sw", "/run/current-system/sw",
+            profile = str(Path("/run/current-system/sw").resolve())
+            if not profile.startswith("/nix/store/"):
+                return "infrastructure", "unexpected system profile path"
+            cmd += ["--dir", "/run/current-system", "--symlink", profile, "/run/current-system/sw",
                     "--setenv", "PATH", "/run/current-system/sw/bin",
                     "--symlink", "/run/current-system/sw/bin", "/bin"]
         else:
@@ -263,11 +267,17 @@ def baseline(task):
     try:
         common.materialize(common.PROJECTS / task["repo"], task["fix"], fixed)
         before, b = isolated_test(parent, task["tests"])
-        after, _ = isolated_test(fixed, task["tests"])
+        after, a = isolated_test(fixed, task["tests"])
         # Require a behavioural assertion failure rather than import/runner failure.
         if before == "deferred" or after == "deferred":
             raise RuntimeError("resource deferral during baseline; resume when idle")
-        return before == "tests_fail" and "FAIL:" in b and "ERROR:" not in b and after == "pass"
+        if before != "tests_fail":
+            return "parent_" + before, b
+        if "FAIL:" not in b or "ERROR:" in b:
+            return "parent_not_assertion_only", b
+        if after != "pass":
+            return "fixed_" + after, a
+        return "eligible", ""
     finally:
         shutil.rmtree(parent, ignore_errors=True)
         shutil.rmtree(fixed, ignore_errors=True)
@@ -358,6 +368,17 @@ def main():
 
 
 def run(a, out):
+    # Prove the exact test launcher recognises a real pass and a real assertion failure.
+    with tempfile.TemporaryDirectory(prefix="qual-v2-control-") as td:
+        root = Path(td)
+        p = root / "test_control.py"
+        for assertion, expected in (("True", "pass"), ("False", "tests_fail")):
+            p.write_text("import unittest\nclass Control(unittest.TestCase):\n    def test_control(self):\n        self.assertTrue(" + assertion + ")\n")
+            status, detail = isolated_test(root, ["test_control.py"])
+            if status != expected:
+                print("sandbox control expected", expected, "got", status, "\n", detail[-2000:], flush=True)
+                raise SystemExit("sandbox preflight failed; no inference dispatched")
+        print("sandbox pass/fail controls verified", flush=True)
     client = OllamaClient(host="http://127.0.0.1:11434", timeout=300)
     installed = client.installed()
     if not all(installed.get(m) for m in PROFILES):
@@ -381,23 +402,45 @@ def run(a, out):
         if results.exists():
             raise SystemExit("results exist without manifest")
         selected = []
+        counts = Counter()
+        examples = set()
         for t in sorted(json.loads(corpus), key=lambda t: digest(t["id"].encode())):
-            if t.get("kind") != "fix" or t.get("failure_mode") != "behaviour":
+            counts["examined"] += 1
+            if t.get("failure_mode") != "behaviour":
+                counts["not_behaviour"] += 1
+                continue
+            if t.get("kind") != "fix":
+                counts["not_fix"] += 1
                 continue
             if not all((m, t["id"]) in v1 for m in PROFILES):
+                counts["missing_paired_v1"] += 1
                 continue
             w = tasks._prepared(t)
             try:
                 fits = make_prompt(t, w, "A") is not None and make_prompt(t, w, "B") is not None
-            except (ValueError, OSError):
-                fits = False
+            except (ValueError, OSError) as exc:
+                counts["source_unusable"] += 1
+                if "source_unusable" not in examples:
+                    print("source unusable:", t["id"], type(exc).__name__, flush=True)
+                    examples.add("source_unusable")
+                continue
             finally:
                 shutil.rmtree(w, ignore_errors=True)
-            if fits and baseline(t):
-                selected.append(t["id"])
-                print("baseline validated:", t["id"], flush=True)
-                if len(selected) == a.limit:
-                    break
+            if not fits:
+                counts["prompt_too_large"] += 1
+                continue
+            status, detail = baseline(t)
+            counts[status] += 1
+            if status != "eligible":
+                if status not in examples:
+                    print("baseline rejected:", t["id"], status, detail[-1200:], flush=True)
+                    examples.add(status)
+                continue
+            selected.append(t["id"])
+            print("baseline validated:", t["id"], flush=True)
+            if len(selected) == a.limit:
+                break
+        print("selection counts:", json.dumps(dict(counts), sort_keys=True), flush=True)
         if not selected:
             raise SystemExit("no comparable, revalidated tasks fit; no inference dispatched")
         tmp = manifest.with_suffix(".tmp")
