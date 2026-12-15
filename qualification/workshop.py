@@ -246,7 +246,7 @@ def trial(task, model, client, regressions):
                 reply = client.generate(
                     model, prompt(task, ws, history, turn), think=profile["think"],
                     options={"temperature": 0, "num_ctx": profile["num_ctx"],
-                             "num_predict": min(profile["num_predict"], 6000)},
+                             "num_predict": profile["num_predict"]},
                     keep_alive="5m", admit=v2.ADMIT, monitor=v2.MONITOR,
                     first_output_timeout=120, stall_timeout=60, total_timeout=900,
                     reject_truncated=True, meta=meta,
@@ -340,6 +340,8 @@ def run(args, out):
     prior = json.loads((prior_dir / "v2-expanded-01.manifest.json").read_text())
     prior_bytes = (prior_dir / "v2-expanded-01.jsonl").read_bytes()
     prior_rows = [json.loads(line) for line in prior_bytes.splitlines()]
+    if v2.digest(Path(v2.__file__).read_bytes()) != prior["identity"]["harness_sha256"]:
+        raise SystemExit("v2 harness differs from previous campaign")
     corpus = (common.CORPUS / "tasks.json").read_bytes()
     if v2.digest(corpus) != prior["identity"]["corpus_sha256"]:
         raise SystemExit("historical corpus changed; comparison refused")
@@ -386,6 +388,7 @@ def run(args, out):
             if client.installed().get(model) != models[model]:
                 raise SystemExit("model digest changed")
             task = byid[tid]
+            print(f"START {model} {tid}: workshop, up to {TURNS} turns", flush=True)
             status, trace, verification, changes, diff = trial(task, model, client, prior["regressions"][tid])
             if status == "deferred":
                 print("resource deferred; resume same trial when idle", flush=True)
