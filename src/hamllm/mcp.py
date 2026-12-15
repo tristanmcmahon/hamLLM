@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
-from . import __version__, config, profiles
+from . import __version__, admission, config, profiles
 from .ollama import OllamaCancelled, OllamaClient, OllamaError
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -82,8 +82,13 @@ class Server:
         keep_alive: str | None = None,
         usage_log: Path | None = None,
         load_profiles: Callable[[], dict[str, dict[str, Any]]] = profiles.load,
+        admit: Callable[[], bool] | None = None,
+        monitor: Callable[[], bool] | None = None,
     ) -> None:
         self.client = client
+        # Fail-closed resource authority, when one is configured (HAMLLM_ADMISSION_COMMAND).
+        self.admit = admit if admit is not None else admission.from_environment()
+        self.monitor = monitor if monitor is not None else admission.monitor_from_environment()
         self.num_ctx = num_ctx if num_ctx is not None else config.num_ctx()
         self.keep_alive = keep_alive if keep_alive is not None else config.mcp_keep_alive()
         self.usage_log = usage_log
@@ -245,6 +250,8 @@ class Server:
                 options={"num_ctx": self.num_ctx, "num_predict": max_tokens},
                 keep_alive=self.keep_alive,
                 cancelled=cancelled,
+                admit=self.admit,
+                monitor=self.monitor,
             )
             if not response.strip():
                 raise ValueError(
