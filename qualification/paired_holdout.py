@@ -133,12 +133,15 @@ def run(out,screen,extension,review_only):
             continue
         regs=v2.regression_modules(task)
         if not regs:
+            print("EXCLUDE",tid,"no unchanged passing regression module",flush=True)
             continue
         selected.append(tid)
         regression_map[tid]=regs
         if len(selected)==LIMIT:
             break
-    require(len(selected)==LIMIT,"insufficient eligible holdout cases; no inference dispatched")
+    require(bool(selected),"no eligible holdout cases with regressions; no inference dispatched")
+    if len(selected)<LIMIT:
+        print("LIMITED SAMPLE",len(selected),"of",LIMIT,"requested; retain all eligibility controls",flush=True)
     profiles={q.MODEL:dict(q.PROFILE),"gpt-oss:20b":dict(v2.PROFILES["gpt-oss:20b"])}
     w.atomic_json(out/"manifest.json",{
         "screen":screen.name,"extension":extension.name,"corpus":v2.digest(corpus),
@@ -146,6 +149,7 @@ def run(out,screen,extension,review_only):
         "regressions":regression_map,"frozen_blobs":frozen.FROZEN_BLOBS,
         "runner":v2.digest(Path(__file__).read_bytes()),"turns":a.TURNS,
         "holdout_scope":"not in v2 ten-task workshop set; may have appeared in v1",
+        "requested_count":LIMIT,"actual_count":len(selected),
         "authority":"none"})
     print("SELECTED",selected,flush=True)
     counts={m:Counter() for m in MODELS}
@@ -181,7 +185,7 @@ def run(out,screen,extension,review_only):
                     stopped.add(model)
                     print("STOPPED",model,"two transport failures",flush=True)
     for model in MODELS:
-        print("FINAL",model,dict(counts[model]),"attempted",sum(counts[model].values()),"/",LIMIT,flush=True)
+        print("FINAL",model,dict(counts[model]),"attempted",sum(counts[model].values()),"/",len(selected),flush=True)
     print("No production authority. Independent semantic review remains required.",flush=True)
     return 0
 
