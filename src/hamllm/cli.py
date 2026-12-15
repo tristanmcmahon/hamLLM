@@ -7,7 +7,7 @@ import os
 import sys
 from typing import Sequence
 
-from . import __version__, config, profiles
+from . import __version__, admission, config, profiles
 from .config import DEFAULT_MODEL  # noqa: F401  (re-exported for callers)
 from .ollama import DEFAULT_HOST, DEFAULT_TIMEOUT_SECONDS, OllamaClient, OllamaError
 
@@ -97,6 +97,8 @@ def run_once(args: argparse.Namespace) -> int:
         think=args.reasoning,
         options=_options(args),
         keep_alive=config.keep_alive(),
+        admit=admission.from_environment(),
+        monitor=admission.monitor_from_environment(),
     )
     if args.json:
         print(json.dumps({"model": model, "response": response}))

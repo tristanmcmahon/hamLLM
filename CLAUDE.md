@@ -16,6 +16,10 @@ Owner's stance: early work, free to re-architect, but `hamllm.agent` and `hamllm
 - `src/hamllm/cli.py`: `run`, `models`, `doctor`, `eval` (`--save`, `--all`, `--repeats`), `resolve`, `mcp`
 - Profiles live in `~/.local/state/hamllm/profiles.json`
 
+## Resource admission and bounded streaming (0.2.2)
+- `hamllm.admission`: fail-closed resource authority. `HAMLLM_ADMISSION_COMMAND=helix` makes `helix-resources admit` the pre-flight gate (retried a few times for momentary lock contention) and `helix-resources status == idle` the in-flight monitor (read-only, never touches the arbiter's lease; two consecutive failures abort). Any other value is a shell-style command whose exit 0 admits before the request; it is never re-run mid-request (no monitor = no in-flight recheck). The bounded stream uses `http.client` directly, so proxy environment variables are not honoured (local Ollama only). Unset = unchanged behaviour. Probing `admit` repeatedly on an arbiter without the lock-contention fix can itself make the arbiter think a game started and stop Ollama, which is why the monitor is status-only.
+- `OllamaClient.generate` is bounded whenever `cancelled`, `admit`, `monitor` or a deadline is passed: a reader thread does the I/O, the caller thread polls cancellation/admission/deadlines every 0.1 s (so a stalled prefill is cancellable), aborting shuts the socket down so Ollama stops, and a stream with no terminal `done` chunk raises `OllamaIncomplete` (`reject_truncated=True` also rejects `done_reason == "length"`).
+
 ## Commands
 `python3 -m pytest -q` (88+ tests, no Ollama needed; live tests need `HAMLLM_LIVE=1`), `ruff check --select F,E9,B,SIM src tests`, `hamllm eval --save --repeats 5 --model TAG`, `hamllm resolve code`. On NixOS there is no pip: use `PYTHONPATH=$PWD/src python3 -m hamllm ...` or `nix-build`. Model names must match exactly (`helix-gemma:latest`, not `helix-gemma`).
 
