@@ -242,6 +242,7 @@ class Server:
         started = time.monotonic()
         status = "error"
         response = ""
+        meta: dict[str, Any] = {}
         try:
             response = self.client.generate(
                 model,
@@ -252,6 +253,7 @@ class Server:
                 cancelled=cancelled,
                 admit=self.admit,
                 monitor=self.monitor,
+                meta=meta,
             )
             if not response.strip():
                 raise ValueError(
@@ -259,7 +261,8 @@ class Server:
                     "on reasoning. Retry with a larger max_tokens or a different model."
                 )
             status = "ok"
-            return f"{response.strip()}\n\n[local model: {model}]"
+            note = " (truncated at max_tokens)" if meta.get("done_reason") == "length" else ""
+            return f"{response.strip()}\n\n[local model: {model}{note}]"
         except OllamaCancelled:
             status = "cancelled"
             raise

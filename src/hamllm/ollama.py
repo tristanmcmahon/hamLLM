@@ -40,8 +40,36 @@ class OllamaNotAdmitted(OllamaError):
 
 # How often the streaming loop wakes to check cancellation, admission and deadlines.
 POLL_SECONDS = 0.1
-# Admission is re-checked at most this often while a request is in flight.
-ADMISSION_RECHECK_SECONDS = 2.0
+# Admission is re-checked at most this often while a request is in flight, and withdrawn only
+# after this many consecutive failed checks (one slow or flaky probe must not kill a good request).
+ADMISSION_RECHECK_SECONDS = 1.0
+ADMISSION_FAILURES_TO_ABORT = 2
+
+
+class _Probe:
+    """Run a blocking callable off-thread so cancellation and deadlines are never held up by it."""
+
+    def __init__(self, fn: Callable[[], bool]) -> None:
+        self.done = threading.Event()
+        self.value = False
+
+        def run() -> None:
+            try:
+                self.value = bool(fn())
+            except BaseException:  # a probe that raises denies
+                self.value = False
+            finally:
+                self.done.set()
+
+        threading.Thread(target=run, name="hamllm-probe", daemon=True).start()
+
+
+def _admitted_before_start(admit: Callable[[], bool], cancelled: Callable[[], bool] | None) -> bool:
+    probe = _Probe(admit)
+    while not probe.done.wait(POLL_SECONDS):
+        if cancelled is not None and cancelled():
+            raise OllamaCancelled("request cancelled")
+    return probe.value
 
 
 def _apply_common(
@@ -168,6 +196,7 @@ class OllamaClient:
         stall_timeout: float | None = None,
         total_timeout: float | None = None,
         reject_truncated: bool = False,
+        meta: dict[str, Any] | None = None,
     ) -> str:
         """Generate text.
 
@@ -176,10 +205,13 @@ class OllamaClient:
 
         * ``cancelled`` is polled every ``POLL_SECONDS`` even when the server is
           silent (a stalled prefill), and the connection is torn down on cancel.
-        * ``admit`` must be true before the request starts. While it runs,
-          ``monitor`` (default: ``admit``) is re-checked every
-          ``ADMISSION_RECHECK_SECONDS``; withdrawal aborts the request with
-          ``OllamaNotAdmitted``. Use a cheap, side-effect-free ``monitor``.
+        * ``admit`` must be true before the request starts (run off-thread, so
+          cancellation is still prompt). While the request runs only ``monitor``
+          is re-checked (every ``ADMISSION_RECHECK_SECONDS``, off-thread); after
+          ``ADMISSION_FAILURES_TO_ABORT`` consecutive failures the request is
+          aborted with ``OllamaNotAdmitted``. No monitor means no in-flight
+          recheck: ``admit`` is never re-run mid-request. A monitor must be cheap
+          and side-effect free.
         * ``first_output_timeout``/``stall_timeout``/``total_timeout`` bound the
           wait for the first chunk, the gap between chunks and the whole call.
         * A stream that ends without a terminal ``done: true`` chunk is rejected
@@ -206,7 +238,7 @@ class OllamaClient:
 
         if cancelled is not None and cancelled():
             raise OllamaCancelled("request cancelled")
-        if admit is not None and not admit():
+        if admit is not None and not _admitted_before_start(admit, cancelled):
             raise OllamaNotAdmitted("resource admission denied")
 
         chunks: list[str] = []
@@ -215,7 +247,7 @@ class OllamaClient:
             "/api/generate",
             payload,
             cancelled=cancelled,
-            admit=monitor if monitor is not None else admit,
+            admit=monitor,
             first_output_timeout=first_output_timeout,
             stall_timeout=stall_timeout,
             total_timeout=total_timeout,
@@ -227,6 +259,8 @@ class OllamaClient:
                 chunks.append(piece)
             if item.get("done") is True:
                 done = True
+                if meta is not None:
+                    meta["done_reason"] = item.get("done_reason")
                 if reject_truncated and item.get("done_reason") == "length":
                     raise OllamaIncomplete("generation hit its token limit and is truncated")
                 break
@@ -266,6 +300,9 @@ class OllamaClient:
 
         def read() -> None:
             try:
+                with lock:
+                    if held["aborted"]:
+                        return
                 connection.request(
                     "POST",
                     parsed.path.rstrip("/") + path,
@@ -276,6 +313,9 @@ class OllamaClient:
                     held["sock"] = connection.sock
                     if held["aborted"] and held["sock"] is not None:
                         _shutdown(held["sock"])
+                        with contextlib.suppress(OSError):
+                            held["sock"].close()
+                        return
                 response = connection.getresponse()
                 if response.status != 200:
                     detail = response.read(4096).decode("utf-8", errors="replace").strip()
@@ -297,15 +337,22 @@ class OllamaClient:
         threading.Thread(target=read, name="hamllm-stream", daemon=True).start()
         started = last_output = last_admit = time.monotonic()
         seen_output = False
+        probe: _Probe | None = None
+        failures = 0
         try:
             while True:
                 now = time.monotonic()
                 if cancelled is not None and cancelled():
                     raise OllamaCancelled("request cancelled")
-                if admit is not None and now - last_admit >= ADMISSION_RECHECK_SECONDS:
-                    last_admit = now
-                    if not admit():
-                        raise OllamaNotAdmitted("resource admission withdrawn during request")
+                if admit is not None:
+                    if probe is not None and probe.done.is_set():
+                        failures = 0 if probe.value else failures + 1
+                        probe = None
+                        if failures >= ADMISSION_FAILURES_TO_ABORT:
+                            raise OllamaNotAdmitted("resource admission withdrawn during request")
+                    if probe is None and now - last_admit >= ADMISSION_RECHECK_SECONDS:
+                        last_admit = now
+                        probe = _Probe(admit)
                 if total_timeout is not None and now - started > total_timeout:
                     raise OllamaStalled(f"request exceeded its {total_timeout:g}s total deadline")
                 if not seen_output and first_output_timeout is not None and now - started > first_output_timeout:

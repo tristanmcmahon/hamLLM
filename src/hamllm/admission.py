@@ -73,7 +73,8 @@ def helix_monitor(*, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> Callable[[], b
 
     This only reads the published status, so it never perturbs the arbiter's
     lease; the arbiter itself still preempts and stops inference when a game
-    starts. Unreadable or unknown state denies.
+    starts. Unreadable or unknown state denies. The streaming loop only aborts
+    after consecutive failures, so one slow call does not kill a request.
     """
 
     def monitor() -> bool:

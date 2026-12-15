@@ -81,21 +81,6 @@ class Handler(BaseHTTPRequestHandler):
             self.server.disconnected.set()
 
 
-@pytest.fixture
-def serve():
-    servers = []
-
-    def make(script):
-        server = Fake(script)
-        servers.append(server)
-        return server
-
-    yield make
-    for server in servers:
-        server.shutdown()
-        server.server_close()
-
-
 def piece(text):
     return {"response": text, "done": False}
 
@@ -195,15 +180,13 @@ def test_denied_admission_never_contacts_the_server(serve):
 def test_admission_withdrawn_mid_request_aborts(monkeypatch, serve):
     monkeypatch.setattr("hamllm.ollama.ADMISSION_RECHECK_SECONDS", 0.2)
     server = serve([piece("a"), 5, DONE])
-    answers = iter([True, False])
-    state = {"last": False}
+    answers = iter([True])
 
     def admit():
-        state["last"] = next(answers, False)
-        return state["last"]
+        return next(answers, False)
 
     with pytest.raises(OllamaNotAdmitted, match="withdrawn"):
-        OllamaClient(server.url, timeout=30).generate("m", "p", admit=admit)
+        OllamaClient(server.url, timeout=30).generate("m", "p", admit=lambda: True, monitor=admit)
     assert server.disconnected.wait(3)
 
 
