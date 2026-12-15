@@ -35,6 +35,7 @@ def function(name, description, props):
 RANGE = {"path":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"}}
 TOOLS = [
     function("read_file","Read numbered lines of an allowed file.",RANGE),
+    function("search","Find literal text in one allowed file; returns matching line numbers, not edit authority.",{"path":{"type":"string"},"query":{"type":"string"}}),
     function("replace_lines","Replace a previously read range with literal text.",dict(RANGE,text={"type":"string"})),
     function("run_test","Run immutable target tests.",{}),
     function("show_diff","Inspect changes against the original tree.",{}),
@@ -43,6 +44,8 @@ TOOLS = [
 NAMES = dict(read_file="read",replace_lines="edit",run_test="test",show_diff="diff",finish="finish")
 INSTRUCTIONS = """Fix the failing historical Python tests using the supplied tools.
 Read source and tests before editing. Only writable paths may change.
+Use search(path, query) to locate symbols or relevant lines, then read_file to inspect the range.
+Use only the declared tools. A rejected call is feedback, not permission to improvise new tools.
 Read a range before editing it; re-read after each edit. Line numbers are
 1-based and inclusive. Insert before N with start=N,end=N-1.
 For a new file read 1,1 then edit 1,0. Supply literal replacement text,
@@ -65,9 +68,36 @@ def extract(mode, content, calls):
         raise ProtocolError("expected_one_native_call")
     fn = calls[0].get("function", {})
     name, args = fn.get("name"), fn.get("arguments")
-    if name not in NAMES or not isinstance(args,dict) or "tool" in args:
-        raise ProtocolError("invalid_native_call")
-    return w.action(json.dumps(dict(args,tool=NAMES[name])))
+    # A well-formed native call can request an unavailable tool. Reply with an
+    # explicit tool error, maintaining the assistant/tool conversation pair.
+    if not isinstance(name,str) or not name or len(name)>128 or not isinstance(args,dict):
+        raise ProtocolError("malformed_native_call")
+    if name=="search":
+        if (set(args)!={"path","query"} or not all(isinstance(v,str) for v in args.values())
+                or not 1<=len(args["query"])<=200):
+            return {"tool":"rejected","reason":"search requires path and a nonempty literal query of at most 200 characters"}
+        return dict(args,tool="search")
+    if name not in NAMES:
+        return {"tool":"rejected","reason":"Unknown tool. Available: "+", ".join(sorted(set(NAMES)|{"search"}))}
+    try:
+        return w.action(json.dumps(dict(args,tool=NAMES[name]))) if "tool" not in args else {"tool":"rejected","reason":"Unexpected tool argument"}
+    except w.Rejected:
+        return {"tool":"rejected","reason":"Invalid arguments for "+name+". Use the declared schema."}
+
+def search_file(ws,path,query):
+    p=w.checked_read_path(ws.root,path,ws.readable)
+    if p.exists() and p.stat().st_size>v2.MAX_FILE:
+        raise w.Rejected("source_too_large")
+    text=p.read_bytes().decode("utf-8") if p.exists() else ""
+    hits=[]
+    count=0
+    for i,line in enumerate(text.splitlines(),1):
+        if query in line:
+            count+=1
+            if len(hits)<20:
+                hits.append(f"{i}: {line[:240]}")
+    # Search must not establish a fresh read view or permit edits.
+    return f"{count} literal matches in {path}. Read the relevant range before editing.\n"+"\n".join(hits)
 
 class Session:
     def __init__(self, model, initial, raw):
@@ -150,6 +180,7 @@ def trial(task, model, client, regressions, raw):
         previous_action = None
         repeats = 0
         status, verification = "turn_budget_exhausted", {}
+        rejected_calls = 0
         for turn in range(1,TURNS+1):
             row = {"turn":turn}
             trace.append(row)
@@ -175,7 +206,16 @@ def trial(task, model, client, regressions, raw):
                 row["status"]=status
                 break
             try:
-                if tool=="read":
+                if tool=="rejected":
+                    rejected_calls+=1
+                    result="Tool call rejected: "+a["reason"]
+                    row["status"]="rejected_tool_call"
+                    if rejected_calls>=3:
+                        status="tool_selection_failed"
+                        break
+                elif tool=="search":
+                    result=search_file(ws,a["path"],a["query"])
+                elif tool=="read":
                     result=ws.read(a["path"],a["start"],min(a["end"],a["start"]+59))
                 elif tool=="edit":
                     result=ws.edit(a["path"],a["start"],a["end"],a["text"])
@@ -202,7 +242,8 @@ def trial(task, model, client, regressions, raw):
                 else:
                     status,verification=w.verify(task,ws.changes(),regressions)
                     break
-                row["status"]="ok"
+                if tool!="rejected":
+                    row["status"]="ok"
             except (ValueError,UnicodeError) as exc:
                 reason=str(exc)
                 row["status"]=reason[:120]
@@ -236,7 +277,7 @@ def run(out):
         raise SystemExit("model or engine changed")
     byid={t["id"]:t for t in json.loads(corpus)}
     w.atomic_json(out/"manifest.json",{"models":models,"engine":client.version(),
-        "tasks":list(TASK_IDS),"modes":MODES,"turns":TURNS,
+        "tasks":list(TASK_IDS),"modes":{"gpt-oss:20b":"native"},"turns":TURNS,
         "harness":v2.digest(Path(__file__).read_bytes()),"corpus":v2.digest(corpus)})
     # Re-establish real pass/fail controls for the exact selected tasks.
     for tid in TASK_IDS:
@@ -244,8 +285,8 @@ def run(out):
         if state!="eligible":
             raise SystemExit("baseline failed: "+tid+" "+state)
     with (out/"raw.jsonl").open("x",encoding="utf-8") as raw:
-        # GPT-OSS first: previously it could not communicate at all.
-        for model in ("gpt-oss:20b","qwen2.5-coder:14b"):
+        # Isolate the newly observed native-tool defect; do not rerun Qwen.
+        for model in ("gpt-oss:20b",):
             for tid in TASK_IDS:
                 print("START",model,MODES[model],tid,flush=True)
                 task=byid[tid]
@@ -280,7 +321,25 @@ def self_test():
             pass
         else:
             raise AssertionError("invalid transport accepted")
-    print("adapted transport offline controls passed",flush=True)
+    observed={"function":{"name":"search","arguments":{"path":"scripts/private_routes_remote.py","query":"encode"}}}
+    assert extract("native","",[observed])=={"tool":"search","path":"scripts/private_routes_remote.py","query":"encode"}
+    unknown={"function":{"name":"shell","arguments":{"cmd":"pwd"}}}
+    assert extract("native","",[unknown])["tool"]=="rejected"
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        root=Path(td)
+        (root/"mod.py").write_text("encode = 1\nother = 2\nencode = 3\n")
+        ws=w.Workshop(root,{"src":["mod.py"],"tests":[]})
+        assert "2 literal matches" in search_file(ws,"mod.py","encode")
+        assert "3: encode = 3" in search_file(ws,"mod.py","encode")
+        assert not ws.views
+        try:
+            search_file(ws,"../outside.py","encode")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("out-of-scope search accepted")
+    print("adapted transport and scoped search offline controls passed",flush=True)
 
 def main():
     p=argparse.ArgumentParser()
