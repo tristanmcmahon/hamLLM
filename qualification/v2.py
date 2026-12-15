@@ -80,9 +80,9 @@ def answer_text(text):
     if text.startswith("<think>") and "</think>" in text:
         text = text.split("</think>", 1)[1].strip()
     # Remove only a single enclosing markdown fence, not arbitrary substrings.
-    if text.startswith("~~~") and text.endswith("~~~"):
+    if text.startswith("~~~") and text.endswith("~~~") and "\n" in text:
         text = text.split("\n", 1)[1][:-3].strip()
-    if text.startswith(chr(96) * 3) and text.endswith(chr(96) * 3):
+    if text.startswith(chr(96) * 3) and text.endswith(chr(96) * 3) and "\n" in text:
         text = text.split("\n", 1)[1][:-3].strip()
     return text
 
@@ -267,7 +267,7 @@ def baseline(task):
         # Require a behavioural assertion failure rather than import/runner failure.
         if before == "deferred" or after == "deferred":
             raise RuntimeError("resource deferral during baseline; resume when idle")
-        return before == "tests_fail" and "FAIL:" in b and after == "pass"
+        return before == "tests_fail" and "FAIL:" in b and "ERROR:" not in b and after == "pass"
     finally:
         shutil.rmtree(parent, ignore_errors=True)
         shutil.rmtree(fixed, ignore_errors=True)
@@ -311,7 +311,7 @@ def run_variant(task, model, mode, client):
             try:
                 edits = parse(answer, mode)
                 apply(root, set(task["src"]), edits)
-            except ValueError as exc:
+            except (ValueError, UnicodeError) as exc:
                 row["status"] = str(exc) if str(exc) in {
                     "out_of_scope", "unsafe_path", "source_too_large", "no_edit_blocks",
                     "unexpected_text", "invalid_json", "invalid_schema", "invalid_edit_count",
