@@ -25,7 +25,10 @@ MAX_WIRE = 4_000_000
 # Frozen value was 60 (hamLife #80: a new-file write was cut off 60 s into a silent tool call).
 FIRST_OUTPUT_TIMEOUT = 120
 STALL_TIMEOUT = 240
-TOTAL_TIMEOUT = 300
+# TOTAL_TIMEOUT: hamLife #82 raised 300 -> 600. A reasoning-heavy turn can use the whole num_predict budget (10000 tokens at
+# ~17 tokens/s is ~590 s) before it writes; the frozen 300 s cut it off (hardened #64 commission, twice). The sandbox's
+# outer wall-clock limits (work 840 s, cgroup RuntimeMaxSec 900) still bound the whole trial.
+TOTAL_TIMEOUT = 600
 SCHEMA = {
     "type": "object",
     "properties": {

@@ -119,11 +119,14 @@ class Scaled(unittest.TestCase):
 
 class ShippedLimits(unittest.TestCase):
     def test_stall_limit_covers_the_largest_permitted_write_and_stays_inside_the_deadline(self):
-        self.assertEqual((a.FIRST_OUTPUT_TIMEOUT, a.TOTAL_TIMEOUT), (120, 300))   # unchanged from the frozen runner
+        self.assertEqual((a.FIRST_OUTPUT_TIMEOUT, a.TOTAL_TIMEOUT), (120, 600))
         self.assertGreater(a.STALL_TIMEOUT, 60)                                   # the frozen value cut #80 off
         self.assertLess(a.STALL_TIMEOUT, a.TOTAL_TIMEOUT)                         # a hang is still caught first
         # 16000-byte replacement cap, 4 bytes/token (generous for code), 16.8 tokens/s measured for Qwen 3.6 27B.
         self.assertLessEqual(16000 / 4 / 16.8, a.STALL_TIMEOUT)
+        # The deadline covers a full num_predict (10000) budget at the measured rate, and stays under the 840 s work limit.
+        self.assertGreaterEqual(a.TOTAL_TIMEOUT, 10000 / 17)
+        self.assertLess(a.TOTAL_TIMEOUT, 840)
 
 
 if __name__ == "__main__":
