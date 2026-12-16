@@ -34,11 +34,11 @@ class Extract(unittest.TestCase):
         acts = a.extract_batch("native", "", [read("mod.py"), call("search", {"path": "", "query": "x"}), call("show_diff")])
         self.assertEqual([x["tool"] for x in acts], ["read", "search", "diff"])
 
-    def test_zero_calls_and_oversize_batches_are_protocol_errors(self):
+    def test_zero_calls_is_a_protocol_error_and_oversize_batches_are_refused_whole(self):
         with self.assertRaises(a.ProtocolError):
             a.extract_batch("native", "", [])
-        with self.assertRaises(a.ProtocolError):
-            a.extract_batch("native", "", [read() for _ in range(a.MAX_BATCH + 1)])
+        over = a.extract_batch("native", "", [read() for _ in range(a.MAX_BATCH + 1)])
+        self.assertEqual([x["tool"] for x in over], ["rejected_batch"])
         self.assertEqual(len(a.extract_batch("native", "", [read() for _ in range(a.MAX_BATCH)])), a.MAX_BATCH)
 
     def test_malformed_call_anywhere_rejects_the_turn(self):
@@ -167,6 +167,9 @@ class Scripted(unittest.TestCase):
         self.assertIn("x = 1", msgs[0]["content"])
         self.assertTrue(msgs[1]["content"].startswith("Not executed"))
         self.assertEqual(trace[1]["status"], "batch_deadline")
+
+    def test_the_prompt_discloses_batching(self):
+        self.assertIn("batch up to 4 read-only calls", a.INSTRUCTIONS)
 
     def test_repeating_the_same_action_still_ends_the_trial(self):
         status, *_ = self.run_script([[read(), read(), read()]])
