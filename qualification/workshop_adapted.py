@@ -19,6 +19,13 @@ TASK_IDS = ("t053", "t032")
 TURNS = 18
 MAX_HISTORY = 48000
 MAX_WIRE = 4_000_000
+# Per-call stream limits, in seconds. Ollama buffers a native tool call and sends no chunk until the call is complete,
+# so a replacement body (edit cap 16000 bytes, roughly 4000-5000 tokens at the ~17 tokens/s measured for Qwen 3.6 27B)
+# is silent for up to ~4 minutes. STALL_TIMEOUT must cover that; TOTAL_TIMEOUT stays the hard deadline for the call.
+# Frozen value was 60 (hamLife #80: a new-file write was cut off 60 s into a silent tool call).
+FIRST_OUTPUT_TIMEOUT = 120
+STALL_TIMEOUT = 240
+TOTAL_TIMEOUT = 300
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -207,7 +214,8 @@ class Session:
         size = 0
         terminal = None
         stream = client._stream("/api/chat",payload,cancelled=None,admit=v2.MONITOR,
-                                first_output_timeout=120,stall_timeout=60,total_timeout=300)
+                                first_output_timeout=FIRST_OUTPUT_TIMEOUT,stall_timeout=STALL_TIMEOUT,
+                                total_timeout=TOTAL_TIMEOUT)
         try:
             for item in stream:
                 evidence = json.dumps({"label":label,"chunk":item},ensure_ascii=False)
