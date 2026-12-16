@@ -86,7 +86,7 @@ class Scaled(unittest.TestCase):
     def test_silent_tool_call_shorter_than_the_stall_limit_completes(self):
         client = self.serve([THINK, 0.8, CALL, DONE])
         action, calls = a.Session(MODEL, "go", io.StringIO()).ask(client, "x/1")
-        self.assertEqual(action, {"tool": "test"})
+        self.assertEqual(action, [{"tool": "test"}])
         self.assertEqual(len(calls), 1)
 
     def trial_with(self, script):

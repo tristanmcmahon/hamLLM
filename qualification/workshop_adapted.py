@@ -29,6 +29,12 @@ STALL_TIMEOUT = 240
 # ~17 tokens/s is ~590 s) before it writes; the frozen 300 s cut it off (hardened #64 commission, twice). The sandbox's
 # outer wall-clock limits (work 840 s, cgroup RuntimeMaxSec 900) still bound the whole trial.
 TOTAL_TIMEOUT = 600
+# hamLife #82: a model may legitimately emit several native tool calls in one turn (Qwen3.8 reads the test and the package
+# together). A turn may carry up to MAX_BATCH calls, executed in order, only if EVERY call is read-only; anything that edits,
+# tests or finishes must be alone. Each call counts as one action (TURNS) and the whole batch runs under BATCH_DEADLINE.
+MAX_BATCH = 4
+BATCH_DEADLINE = 60
+READ_ONLY = frozenset({"read","search","diff"})
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -72,14 +78,8 @@ Only one action per turn. Finish when ready. The harness determines success."""
 class ProtocolError(ValueError):
     pass
 
-def extract(mode, content, calls):
-    if mode == "schema":
-        if calls:
-            raise ProtocolError("unexpected_native_call")
-        return w.action(content)
-    if len(calls) != 1:
-        raise ProtocolError("expected_one_native_call")
-    fn = calls[0].get("function", {})
+def _native_action(call):
+    fn = call.get("function", {}) if isinstance(call, dict) else {}
     name, args = fn.get("name"), fn.get("arguments")
     # A well-formed native call can request an unavailable tool. Reply with an
     # explicit tool error, maintaining the assistant/tool conversation pair.
@@ -96,6 +96,34 @@ def extract(mode, content, calls):
         return w.action(json.dumps(dict(args,tool=NAMES[name]))) if "tool" not in args else {"tool":"rejected","reason":"Unexpected tool argument"}
     except w.Rejected:
         return {"tool":"rejected","reason":"Invalid arguments for "+name+". Use the declared schema."}
+
+def extract(mode, content, calls):
+    if mode == "schema":
+        if calls:
+            raise ProtocolError("unexpected_native_call")
+        return w.action(content)
+    if len(calls) != 1:
+        raise ProtocolError("expected_one_native_call")
+    return _native_action(calls[0])
+
+def extract_batch(mode, content, calls):
+    """The actions of one assistant turn, validated as a whole BEFORE any is executed. One call behaves exactly as before.
+    Several calls (native mode only) are accepted only when each is a well-formed read-only call; anything else becomes a
+    single ``rejected_batch`` action that executes nothing. Structurally malformed calls still raise ProtocolError."""
+    if mode != "native" or len(calls) == 1:
+        return [extract(mode, content, calls)]
+    if not 1 <= len(calls) <= MAX_BATCH:
+        raise ProtocolError("expected_one_native_call" if not calls else "batch_too_large")
+    actions = [_native_action(c) for c in calls]
+    ids = [c.get("id") for c in calls]
+    if any(i is not None for i in ids) and (len(set(ids)) != len(ids) or not all(isinstance(i, str) and i for i in ids)):
+        return [{"tool":"rejected_batch","reason":"tool call ids must be unique and nonempty","n":len(calls)}]
+    bad = [a["tool"] for a in actions if a["tool"] not in READ_ONLY]
+    if bad:
+        return [{"tool":"rejected_batch","n":len(calls),
+                 "reason":"only read-only calls (read_file, search, show_diff) may be batched; send "
+                          "replace_lines, run_test and finish alone, one per turn"}]
+    return actions
 
 MAX_SEARCH_FILES = 200
 MAX_SEARCH_BYTES = 4_000_000
@@ -241,7 +269,7 @@ class Session:
         if terminal != "stop":
             raise ProtocolError("incomplete_"+str(terminal))
         text = "".join(content)
-        action = extract(self.mode,text,calls)
+        action = extract_batch(self.mode,text,calls)
         assistant = {"role":"assistant","content":text}
         if self.mode == "native":
             assistant["tool_calls"] = calls
@@ -250,11 +278,17 @@ class Session:
         self.messages.append(assistant)
         return action, calls
 
-    def observe(self, calls, result):
+    def observe(self, calls, results):
+        if isinstance(results, str):
+            results = [results]
         if self.mode == "native":
-            self.messages.append({"role":"tool","tool_name":calls[0]["function"]["name"],"content":result})
+            for call, result in zip(calls, results):
+                msg = {"role":"tool","tool_name":call["function"]["name"],"content":result}
+                if isinstance(call.get("id"), str) and call["id"]:
+                    msg["tool_call_id"] = call["id"]
+                self.messages.append(msg)
         else:
-            self.messages.append({"role":"user","content":"Tool result:\n"+result+"\nContinue with one action."})
+            self.messages.append({"role":"user","content":"Tool result:\n"+results[0]+"\nContinue with one action."})
 
 def trial(task, model, client, regressions, raw):
     root = tasks._prepared(task)
@@ -271,11 +305,12 @@ def trial(task, model, client, regressions, raw):
         repeats = 0
         status, verification = "turn_budget_exhausted", {}
         rejected_calls = 0
-        for turn in range(1,TURNS+1):
-            row = {"turn":turn}
+        used = 0                      # individual calls executed or refused; every call counts against TURNS
+        while used < TURNS:
+            row = {"turn":used+1}
             trace.append(row)
             try:
-                a,calls = session.ask(client,f"{model}/{task['id']}/{turn}")
+                actions,calls = session.ask(client,f"{model}/{task['id']}/{used+1}")
             except OllamaNotAdmitted:
                 return "deferred",trace,{}, {}, ""
             except (OllamaError,ProtocolError,w.Rejected,ValueError,KeyError,TypeError) as exc:
@@ -284,67 +319,109 @@ def trial(task, model, client, regressions, raw):
                 status=row["status"]
                 print("  transport rejected:",row["detail"],flush=True)
                 break
-            tool=a["tool"]
-            row["tool"]=tool
-            if a==previous_action:
-                repeats+=1
-            else:
-                repeats=0
-            previous_action=a
-            if repeats>=2:
-                status="repeated_action"
-                row["status"]=status
-                break
-            try:
-                if tool=="rejected":
-                    rejected_calls+=1
-                    result="Tool call rejected: "+a["reason"]
-                    row["status"]="rejected_tool_call"
-                    if rejected_calls>=3:
-                        status="tool_selection_failed"
-                        break
-                elif tool=="search":
-                    result=search_file(ws,a["path"],a["query"])
-                elif tool=="read":
-                    result=ws.read(a["path"],a["start"],min(a["end"],a["start"]+59))
-                elif tool=="edit":
-                    result=ws.edit(a["path"],a["start"],a["end"],a["text"])
-                elif tool=="diff":
-                    result=ws.diff()[:6000] or "No changes."
-                elif tool=="test":
-                    state=v2.digest(json.dumps(ws.changes(),sort_keys=True).encode())
-                    if state==previous_test:
-                        raise w.Rejected("unchanged_candidate: edit before testing again")
-                    if ws.tests>=w.TESTS:
-                        raise w.Rejected("test_budget_exhausted")
-                    ws.tests+=1
-                    previous_test=state
-                    test_status,detail=w.check_tests(root,task["tests"])
-                    row["test_status"]=test_status
-                    if test_status=="deferred":
+            n = len(calls)
+            if actions[0]["tool"]=="rejected_batch" or used+n>TURNS:
+                # Nothing in a refused batch is executed: it is validated, or sized against the budget, as a whole.
+                reason = actions[0]["reason"] if actions[0]["tool"]=="rejected_batch" else (
+                    "action budget: "+str(n)+" calls exceed the "+str(TURNS-used)+" actions remaining")
+                row["tool"]="rejected_batch"
+                row["status"]="rejected_batch"
+                rejected_calls+=1
+                used+=n
+                session.observe(calls,["Batch rejected: "+reason+". No call was executed."]*n)
+                print(f"  {model} {task['id']} {row['turn']}: rejected_batch",flush=True)
+                if rejected_calls>=3:
+                    status="tool_selection_failed"
+                    break
+                continue
+            stop = False
+            results = []
+            started = time.monotonic()
+            for index,a in enumerate(actions):
+                if index:
+                    row = {"turn":used+1}
+                    trace.append(row)
+                    # Between calls of one batch: the execution deadline, then resource admission, are re-checked.
+                    if time.monotonic()-started>BATCH_DEADLINE:
+                        row["tool"]=a["tool"]; row["status"]="batch_deadline"
+                        results.append("Not executed: the batch deadline passed.")
+                        used+=1
+                        continue
+                    v2.wait_idle()
+                    if not v2.ADMIT():
                         return "deferred",trace,{}, {}, ""
-                    if test_status=="pass":
-                        status,verification=w.verify(task,ws.changes(),regressions)
-                        break
-                    # Even an import/syntax error can be caused by an edit.
-                    # Return the actual diagnostic rather than silently ending.
-                    result="Test status: "+test_status+"\n"+detail[-4500:]
+                tool=a["tool"]
+                row["tool"]=tool
+                used+=1
+                if a==previous_action:
+                    repeats+=1
                 else:
-                    status,verification=w.verify(task,ws.changes(),regressions)
+                    repeats=0
+                previous_action=a
+                if repeats>=2:
+                    status="repeated_action"
+                    row["status"]=status
+                    stop = True
                     break
-                if tool!="rejected":
-                    row["status"]="ok"
-            except (ValueError,UnicodeError) as exc:
-                reason=str(exc)
-                row["status"]="syntax_rejected" if reason.startswith("syntax_rejected:") else reason[:120]
-                if reason=="unsafe_path" or (reason=="out_of_scope" and tool=="edit"):
-                    status=reason
-                    break
-                result="Rejected: "+reason[:240]+". No change applied."
-            session.observe(calls,result+"\nRemaining edits: "+str(w.EDITS-ws.edits)+
+                try:
+                    if tool=="rejected":
+                        rejected_calls+=1
+                        result="Tool call rejected: "+a["reason"]
+                        row["status"]="rejected_tool_call"
+                        if rejected_calls>=3:
+                            status="tool_selection_failed"
+                            stop = True
+                            break
+                    elif tool=="search":
+                        result=search_file(ws,a["path"],a["query"])
+                    elif tool=="read":
+                        result=ws.read(a["path"],a["start"],min(a["end"],a["start"]+59))
+                    elif tool=="edit":
+                        result=ws.edit(a["path"],a["start"],a["end"],a["text"])
+                    elif tool=="diff":
+                        result=ws.diff()[:6000] or "No changes."
+                    elif tool=="test":
+                        state=v2.digest(json.dumps(ws.changes(),sort_keys=True).encode())
+                        if state==previous_test:
+                            raise w.Rejected("unchanged_candidate: edit before testing again")
+                        if ws.tests>=w.TESTS:
+                            raise w.Rejected("test_budget_exhausted")
+                        ws.tests+=1
+                        previous_test=state
+                        test_status,detail=w.check_tests(root,task["tests"])
+                        row["test_status"]=test_status
+                        if test_status=="deferred":
+                            return "deferred",trace,{}, {}, ""
+                        if test_status=="pass":
+                            status,verification=w.verify(task,ws.changes(),regressions)
+                            stop = True
+                            break
+                        # Even an import/syntax error can be caused by an edit.
+                        # Return the actual diagnostic rather than silently ending.
+                        result="Test status: "+test_status+"\n"+detail[-4500:]
+                    else:
+                        status,verification=w.verify(task,ws.changes(),regressions)
+                        stop = True
+                        break
+                    if tool!="rejected":
+                        row["status"]="ok"
+                except (ValueError,UnicodeError) as exc:
+                    reason=str(exc)
+                    row["status"]="syntax_rejected" if reason.startswith("syntax_rejected:") else reason[:120]
+                    if reason=="unsafe_path" or (reason=="out_of_scope" and tool=="edit"):
+                        status=reason
+                        stop = True
+                        break
+                    result="Rejected: "+reason[:240]+". No change applied."
+                results.append(result)
+                print(f"  {model} {task['id']} {row['turn']}: {tool} {row.get('test_status',row['status'])}",flush=True)
+            if stop:
+                break
+            results = [r for r in results]
+            results[-1] += ("\nRemaining edits: "+str(w.EDITS-ws.edits)+
                             "; test calls: "+str(w.TESTS-ws.tests)+
-                            "; turns: "+str(TURNS-turn))
-            print(f"  {model} {task['id']} {turn}: {tool} {row.get('test_status',row['status'])}",flush=True)
+                            "; turns: "+str(TURNS-used))
+            session.observe(calls,results)
         else:
             status,verification=w.verify(task,ws.changes(),regressions)
         return status,trace,verification,ws.changes(),ws.diff()
