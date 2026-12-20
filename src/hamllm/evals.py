@@ -483,8 +483,8 @@ class CaseSummary:
 
     @property
     def median_seconds(self) -> float:
-        times = sorted(r.seconds for r in self.runs)
-        return times[len(times) // 2] if times else 0.0
+        times = [r.seconds for r in self.runs]
+        return statistics.median(times) if times else 0.0
 
 
 _PLAIN_TEXT_TOOL_CALL = re.compile(r'\s*(?:```(?:json)?\s*)?\{\s*"name"\s*:')

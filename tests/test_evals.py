@@ -410,3 +410,13 @@ def test_report_uses_true_median_and_records_category_latency():
     got = report("m", summaries)
     assert got["median_seconds"] == 51.5
     assert got["category_median_seconds"] == {"basic": 2.0, "coding": 150.0}
+    assert {c["name"]: c["median_seconds"] for c in got["cases"]} == {"b": 2.0, "c": 150.0}
+
+
+def test_case_summary_median_seconds_is_true_median():
+    from hamllm.evals import Case, CaseSummary, RunResult
+
+    case = Case("b", "basic", "", "", lambda outcome: None)
+    assert CaseSummary(case, [RunResult(True, 1.0), RunResult(True, 3.0)]).median_seconds == 2.0
+    assert CaseSummary(case, [RunResult(True, 1.0), RunResult(True, 5.0), RunResult(True, 2.0)]).median_seconds == 2.0
+    assert CaseSummary(case, []).median_seconds == 0.0
