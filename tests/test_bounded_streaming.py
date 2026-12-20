@@ -24,12 +24,14 @@ from hamllm.ollama import (
 class Fake(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, script):
+    def __init__(self, script, hold=3.0):
         super().__init__(("127.0.0.1", 0), Handler)
         self.script = script
+        self.hold = hold                  # seconds the connection stays open after the script, so a client abort is observable
         self.disconnected = threading.Event()
         self.payloads = []
-        threading.Thread(target=self.serve_forever, daemon=True).start()
+        # shutdown() waits for one poll of serve_forever: the 0.5 s default cost every test half a second
+        threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     @property
     def url(self):
@@ -73,7 +75,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # Hold the connection open briefly so a client abort is observable as a disconnect.
         try:
-            for _ in range(30):
+            for _ in range(int(round(self.server.hold / 0.1))):
                 time.sleep(0.1)
                 self.wfile.write(b"")
                 self.wfile.flush()
@@ -111,6 +113,7 @@ def test_cancel_mid_stream_disconnects(serve):
 
 def test_stream_without_terminal_done_is_rejected(serve):
     server = serve([piece("par"), piece("tial")])
+    server.hold = 0                       # this test needs the server to close (EOF), not to observe an abort
     # Server closes after the script: EOF with no done chunk.
     server.script.append(0)
     with pytest.raises(OllamaIncomplete):
@@ -119,6 +122,7 @@ def test_stream_without_terminal_done_is_rejected(serve):
 
 def test_empty_stream_is_rejected(serve):
     server = serve([])
+    server.hold = 0                       # the empty stream ends at once: EOF, no abort to observe
     with pytest.raises(OllamaIncomplete):
         OllamaClient(server.url, timeout=5).generate("m", "p", first_output_timeout=5)
 
@@ -207,7 +211,7 @@ def test_http_error_is_reported(serve):
             self.wfile.write(b"nope")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Bad)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         with pytest.raises(OllamaError, match="HTTP 500: nope"):
             OllamaClient(f"http://127.0.0.1:{server.server_address[1]}", timeout=5).generate(
