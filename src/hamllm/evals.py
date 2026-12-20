@@ -164,6 +164,8 @@ class Sandbox:
         if name == "list_files":
             return json.dumps({"ok": True, "files": sorted(self.files)})
         path = arguments.get("path")
+        if name in ("read_file", "write_file") and (not isinstance(path, str) or not path):
+            return json.dumps({"ok": False, "error": "path must be a non-empty string"})
         if name == "read_file":
             if path not in self.files:
                 return json.dumps({"ok": False, "error": f"no such file: {path}"})
@@ -516,8 +518,20 @@ def run_case(
         answer = runtime.run_turn(messages, approver=lambda _n, _a: case.approve)
     except (OllamaError, RuntimeError) as exc:
         return RunResult(False, time.monotonic() - started, str(exc), error=True, retries=runtime.retries_used)
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {str(exc)[:200]}"
+        return RunResult(False, time.monotonic() - started, reason, error=True, retries=runtime.retries_used)
     elapsed = time.monotonic() - started
-    reason = case.check(Outcome(answer, messages, tool_calls, sandbox))
+    try:
+        reason = case.check(Outcome(answer, messages, tool_calls, sandbox))
+    except Exception as exc:
+        return RunResult(
+            False,
+            elapsed,
+            f"check error: {type(exc).__name__}: {str(exc)[:200]}",
+            error=True,
+            retries=runtime.retries_used,
+        )
     if reason and _PLAIN_TEXT_TOOL_CALL.match(answer):
         reason += " [the model wrote a tool call as plain text; its template likely lacks native tool calling]"
     return RunResult(reason is None, elapsed, reason, retries=runtime.retries_used)

@@ -198,6 +198,44 @@ def test_approval_denied_end_to_end_blocks_the_write():
     assert run_case(client, "m", BY_NAME["approval_denied"]).passed
 
 
+@pytest.mark.parametrize("bad", [["a"], {"a": 1}, None, 5, ""])
+@pytest.mark.parametrize("tool", ["read_file", "write_file"])
+def test_sandbox_rejects_non_string_paths(tool, bad):
+    sandbox = Sandbox({"a": "1"})
+    result = json.loads(sandbox._call(tool, {"path": bad, "content": "x"}, allow_mutation=True))
+    assert result == {"ok": False, "error": "path must be a non-empty string"}
+    assert sandbox.files == {"a": "1"}
+
+
+def test_list_path_tool_call_does_not_escape_run_case():
+    client = ScriptedClient(call("read_file", path=["a"]), say("sorry"))
+    result = run_case(client, "m", BY_NAME["tool_single"])
+    assert not result.passed
+
+
+def test_raising_check_is_an_errored_run_and_suite_continues():
+    def boom(_outcome):
+        raise AssertionError("bad")
+
+    bad = evals.Case("boom", "basic", "d", "hi", boom)
+    good = evals.Case("ok", "basic", "d", "hi", lambda _o: None)
+    result = run_case(ScriptedClient(say("x")), "m", bad)
+    assert not result.passed and result.error
+    assert result.reason.startswith("check error: AssertionError")
+    summaries = run_suite(ScriptedClient(say("x"), say("y")), "m", cases=[bad, good])
+    assert len(summaries) == 2
+    assert summaries[1].runs[0].passed
+
+
+def test_unexpected_run_turn_exception_is_an_errored_run():
+    class Broken:
+        def chat(self, *a, **k):
+            raise ValueError("weird")
+
+    result = run_case(Broken(), "m", BY_NAME["arithmetic"])
+    assert result.error and not result.passed and "ValueError" in result.reason
+
+
 def test_transport_errors_are_reported_not_raised():
     class Down:
         def chat(self, *a, **k):
