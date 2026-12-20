@@ -186,6 +186,27 @@ def _remove(text: str, node: Node, target: Member) -> str:
     return text[: target.key.start] + text[target.value.end :]
 
 
+def _existing_env(text: str, node: Node) -> dict[str, str]:
+    """Return string-valued env entries of an existing hamllm object, or {} on any doubt."""
+    if node.kind != "object":
+        return {}
+    try:
+        tokens = _tokens(text[node.start : node.end])
+        pieces: list[str] = []
+        for index, token in enumerate(tokens):
+            following = tokens[index + 1].kind if index + 1 < len(tokens) else ""
+            if token.kind == "," and following in ("}", "]"):
+                continue
+            pieces.append(text[node.start : node.end][token.start : token.end])
+        data = json.loads("".join(pieces))
+    except (SettingsError, ValueError):
+        return {}
+    env = data.get("env") if isinstance(data, dict) else None
+    if not isinstance(env, dict):
+        return {}
+    return {key: val for key, val in env.items() if isinstance(val, str)}
+
+
 def render(text: str | None, *, install: bool, model: str, host: str | None) -> str | None:
     if text is None:
         if not install:
@@ -207,6 +228,12 @@ def render(text: str | None, *, install: bool, model: str, host: str | None) -> 
         if hamllm is None:
             changed = _insert(text, servers.value, "hamllm", value) if install else text
         elif install:
+            env = _existing_env(text, hamllm.value)
+            if env:
+                env["HAMLLM_MODEL"] = model
+                if host:
+                    env["HAMLLM_HOST"] = host
+                value = json.dumps({**entry, "env": env}, ensure_ascii=False)
             changed = text[: hamllm.value.start] + value + text[hamllm.value.end :]
         else:
             changed = _remove(text, servers.value, hamllm)

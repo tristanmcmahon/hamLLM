@@ -134,6 +134,61 @@ class EnvironmentValidationTests(unittest.TestCase):
                 cli.main(["mcp"])
 
 
+class ZedEnvPreservationTests(unittest.TestCase):
+    EXISTING = (
+        '{\n  "theme": "x",\n  "context_servers": {"hamllm": {"command": "old",\n'
+        '    // keep timeout\n'
+        '    "env": {"HAMLLM_MODEL": "old", "HAMLLM_MCP_TIMEOUT": "240", /* c */\n'
+        '      "HAMLLM_HOST": "http://helix:11434", "N": 3,},\n  },}\n}\n'
+    )
+
+    def render(self, text, host=None, model="code"):
+        from hamllm import zed_settings
+
+        return zed_settings.render(text, install=True, model=model, host=host)
+
+    def entry(self, text):
+        import json
+        import re
+
+        match = re.search(r'"hamllm": (\{.*?\}\})', text)
+        return json.loads(match.group(1))
+
+    def test_preserves_extra_env_and_host(self):
+        out = self.render(self.EXISTING)
+        self.assertEqual(
+            self.entry(out),
+            {
+                "command": "hamllm",
+                "args": ["mcp"],
+                "env": {
+                    "HAMLLM_MODEL": "code",
+                    "HAMLLM_MCP_TIMEOUT": "240",
+                    "HAMLLM_HOST": "http://helix:11434",
+                },
+            },
+        )
+        self.assertTrue(out.startswith('{\n  "theme": "x",'))
+        self.assertEqual(self.render(out), out)
+
+    def test_explicit_host_overrides(self):
+        out = self.render(self.EXISTING, host="http://x:1")
+        self.assertEqual(self.entry(out)["env"]["HAMLLM_HOST"], "http://x:1")
+        self.assertEqual(self.entry(out)["env"]["HAMLLM_MCP_TIMEOUT"], "240")
+
+    def test_malformed_env_falls_back(self):
+        text = '{"context_servers": {"hamllm": {"env": ["a"]}}}'
+        self.assertEqual(
+            self.entry(self.render(text, model="m")),
+            {"command": "hamllm", "args": ["mcp"], "env": {"HAMLLM_MODEL": "m"}},
+        )
+
+    def test_missing_env_and_non_object_entry(self):
+        for text in ('{"context_servers": {"hamllm": {}}}', '{"context_servers": {"hamllm": 5}}'):
+            out = self.render(text, model="m")
+            self.assertEqual(self.entry(out)["env"], {"HAMLLM_MODEL": "m"})
+
+
 class TimeoutPrecedenceTests(unittest.TestCase):
     def test_explicit_mcp_timeout_overrides_invalid_environment(self):
         with patch.dict("os.environ", {"HAMLLM_MCP_TIMEOUT": "garbage"}, clear=False), patch(
