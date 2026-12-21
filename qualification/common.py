@@ -51,14 +51,19 @@ def show(repo, commit, path):
     return r.stdout if r.returncode == 0 else None
 
 
-def sandbox_run(work, argv, timeout=TEST_TIMEOUT):
-    """Run argv with cwd ``work`` inside bwrap: no network, read-only system, writable only ``work``."""
-    cmd = [BWRAP, "--unshare-all", "--die-with-parent", "--new-session",
-           "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-           "--tmpfs", "/home", "--tmpfs", "/tmp", "--tmpfs", "/run/user",
-           "--bind", str(work), str(work), "--chdir", str(work),
-           "--setenv", "HOME", "/tmp", "--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--clearenv",
-           "--setenv", "PATH", os.environ.get("PATH", "/run/current-system/sw/bin"), "--setenv", "HOME", "/tmp",
+def sandbox_run(work, argv, timeout=TEST_TIMEOUT, *, roots=None, ro_work=False, extra=(), path=None):
+    """Run argv with cwd ``work`` inside bwrap: no network, read-only system, writable only ``work``.
+
+    ``roots``: bind only these paths (read-only) instead of all of /, e.g. the closure of the tools a verifier
+    needs, so nothing else on the host (such as a deployed system's store paths) is visible. ``ro_work`` binds
+    ``work`` read-only. ``extra``: (source, dest) pairs bound read-only. ``path``: PATH inside the sandbox.
+    """
+    system = ["--ro-bind", "/", "/"] if roots is None else [a for r in roots for a in ("--ro-bind", r, r)]
+    binds = [a for src, dest in extra for a in ("--ro-bind", str(src), dest)]
+    cmd = [BWRAP, "--unshare-all", "--die-with-parent", "--new-session", *system,
+           "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/home", "--tmpfs", "/tmp", "--tmpfs", "/run/user",
+           "--ro-bind" if ro_work else "--bind", str(work), str(work), *binds, "--chdir", str(work), "--clearenv",
+           "--setenv", "PATH", path or os.environ.get("PATH", "/run/current-system/sw/bin"), "--setenv", "HOME", "/tmp",
            "--setenv", "PYTHONDONTWRITEBYTECODE", "1", *argv]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace")

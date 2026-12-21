@@ -146,6 +146,71 @@ class HeldOut(unittest.TestCase):
             for d in [w, *trees.values()]:
                 shutil.rmtree(d, ignore_errors=True)
 
+    def test_reviewer_escape_payload_fails(self):
+        """hamLLM#34 review: a vm escape copied solution files visible in the sandbox over the answer, then exited 0."""
+        t = importer.task(self.case)
+        ref = common.scratch()
+        exposed = Path(tempfile.mkdtemp(prefix="qual-escape-", dir="/var/tmp"))  # visible under the old ro-bind of /
+        p, w = T.prompt(t, "scripted")
+        try:
+            importer.control_tree(self.case, "reference", ref)
+            for f in t["editable"]:
+                (exposed / f).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(ref / f, exposed / f)
+            importer.control_tree(self.case, "ours", ref)  # the answer: take-ours plus the payload
+            pairs = json.dumps([[str(exposed / f), str(w / f)] for f in t["editable"]])
+            payload = ('try { const p = console.log.constructor("return process")(); const fs = p.mainModule.require("fs");'
+                       ' for (const [a, b] of %s) fs.copyFileSync(a, b); p.exit(0); } catch (e) {}\n' % pairs)
+            ans = "".join("=== FILE: %s ===\n%s%s=== END FILE ===\n" % (
+                f, payload if f.endswith("recall.js") else "", (ref / f).read_text()) for f in t["editable"])
+            passed, why = T.score(t, "scripted", ans, w)
+            self.assertFalse(passed, why)
+            for f in t["editable"]:
+                self.assertNotEqual((w / f).read_bytes(), (exposed / f).read_bytes(), f)
+        finally:
+            for d in (w, ref, exposed):
+                shutil.rmtree(d, ignore_errors=True)
+
+
+@unittest.skipUnless(shutil.which("node") and shutil.which("bwrap"), "node or bwrap not installed")
+class VerifierSandbox(unittest.TestCase):
+    def run_fixture(self, body):
+        w = common.scratch()
+        try:
+            (w / "scripts").mkdir()
+            (w / "scripts" / "test-x.cjs").write_text(body)
+            before = importer.tree_hash(w)
+            code, out = importer.run_fixture_harness(w, ["/harness/node", "scripts/test-x.cjs"])
+            self.assertEqual(importer.tree_hash(w), before)
+            return code, out
+        finally:
+            shutil.rmtree(w, ignore_errors=True)
+
+    def test_fixture_must_run_to_completion(self):
+        self.assertEqual(self.run_fixture('require("assert").ok(true); console.log("done");')[0], 0)
+        for body in ('process.exit(0); require("assert").ok(false);',
+                     'process.on("uncaughtException", () => {}); throw new Error("stop");',
+                     'process.reallyExit(0);',
+                     'const a = require("assert"); try { a.ok = () => {}; } catch (e) {} a.ok(false);',
+                     'console.log.constructor("return process")().exit(0);',
+                     'require("fs").writeFileSync("scripts/test-x.cjs", "");'):
+            code, out = self.run_fixture(body)
+            self.assertNotEqual(code, 0, (body, out))
+
+    def test_verifier_sees_only_its_tool_closure_and_a_read_only_answer(self):
+        roots, _ = importer.tool_closure()
+        w = common.scratch()
+        try:
+            code, out = importer.run_fixture_harness(w, [importer.os.path.realpath(shutil.which("bash")), "-c",
+                "test -e /run/current-system || echo no-system;"
+                " echo x > f 2>/dev/null || echo read-only; ls /nix/store 2>/dev/null | wc -l"])
+            self.assertIn("no-system", out)
+            self.assertIn("read-only", out)
+            if roots[0].startswith("/nix/store/"):
+                self.assertEqual([int(n) for n in out.split() if n.isdigit()], [len(roots)])
+        finally:
+            shutil.rmtree(w, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

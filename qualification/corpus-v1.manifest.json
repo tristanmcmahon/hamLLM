@@ -659,6 +659,17 @@
     "task.json": "70cee07f75942cd7b1a1deb77c15a38c97e2c744cdf728fb9e136be5f8677702",
     "verify.sh": "5e27e79863681edacc94ef119a3d970feee5243e8d0664b28330df7fe63dab92",
     "reference.bundle": "6c7511c80ff44ba4e099d6b77fca848ea389962a9738eeddf506cf24543ece22"
+   },
+   "start": {
+    "ours": "8bdb3b96c7f29768b3578edcb6a794e4127fdd21",
+    "theirs": "9fc66ad9f418e6d4a75e7b507c51374713e4a9c9",
+    "tree": "b819bd394db46b779bdfdc62df5860ecc1da2e1c",
+    "editable": [
+     "config/workspace/recall.js",
+     "docs/workspace-recall.md",
+     "scripts/workspace-capture.sh",
+     "scripts/workspace-recall.sh"
+    ]
    }
   }
  ]

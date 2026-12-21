@@ -24,21 +24,38 @@ Corpus and results live outside the repo (private source history). Known limits:
 ## Splits: visible and held out (corpus-v1 increment 1)
 
 - **visible** (92 mined tasks: 50 behaviour, 42 interface-missing). Each fix is a commit in repository history, so anyone with the history can see it. These tasks may be used for training material and few-shot examples. Scores on them measure competence, not generalisation.
-- **heldout** (1 case: `merge-stacked-prs-196-208`, the D23 merge). Evaluation only; never train on it or show it. The staged case (`task.json`, `verify.sh`, `reference.bundle`) stays in `$HAMLIFE_HELDOUT` (default `~/.local/state/hamlife/corpus-staging-v1`). Only the hashes of these files are committed.
+- **heldout** (1 case: `merge-stacked-prs-196-208`, the D23 merge). Evaluation only; never train on it or show it. The staged case (`task.json`, `verify.sh`, `reference.bundle`) stays in `$HAMLIFE_HELDOUT` (default `~/.local/state/hamlife/corpus-staging-v1`). The manifest commits only the hashes of these files and the public commits the start tree is built from.
 
-Held-out cases use the **scripted** task kind. The candidate gets the task statement and the conflicted files with their markers. It replies with whole files (`=== FILE: path ===` ... `=== END FILE ===`), and only the conflicted files may change. The case's own verifier (17 checks for D23) then runs in the sandbox against the result. The harness keeps held-out material away from the candidate in four ways:
+**D23 is held out from this corpus only, not from the public record.** The answer is already public in two places:
 
-- `importer.task()` returns public fields only.
+- nixos-helix `main` contains commit 7888943 (2026-12-17), the physically exercised #196 resolution. Its four conflicted files are byte-identical to the reference, and its tree passes the verifier (17/17 when measured with this harness).
+- hamLife `docs/infrastructure-deficiencies.md` (D23) describes the three discriminating behaviours, and hamLife history is in the visible, may-train split.
+
+Freeze the case before training on that history, the same rule as the hamLights case below. Any training on nixos-helix or hamLife history after 2026-12-17 contaminates D23, and a model trained that way must not be scored on it as an unseen case.
+
+Held-out cases use the **scripted** task kind. The candidate gets the task statement and the conflicted files with their markers. It replies with whole files (`=== FILE: path ===` ... `=== END FILE ===`), and only the conflicted files may change. The case's own verifier (17 checks for D23) then runs against the result.
+
+How the harness keeps held-out material away from the candidate:
+
+- `importer.task()` and `prepare()` use only public fields and the pinned public commits (`start` in the manifest). They do not read the reference bundle.
+- The bundle is fetched only on the control path (`control_tree`) and when the manifest is rewritten. It goes into a scratch repository that must be under /tmp or /home, which the sandbox hides; any other `QUAL_TMP` is refused. The scratch repository borrows the local clone's objects through git alternates and writes nothing to the clone.
 - `assert_public` refuses any prompt that contains the reference commit or any verifier check.
-- The verifier runs as `bash -c` text only after the answer is fixed.
-- The reference is extracted only for controls, into a scratch directory that the sandbox's tmpfs over /home and /tmp hides.
 
-The scratch repository borrows the local clone's objects through git alternates and writes nothing to the clone. Controls, which `tests/test_qualification.py` also runs:
+How the verifier is made hard to game (hamLLM#34 review: a vm escape in recall.js copied deployed solution files over the answer and exited 0, which scored 17/17):
+
+- The answer tree is bound **read-only** and hashed before and after. Any change fails the case.
+- The sandbox binds only the closure of the verifier's tools (bash, grep, node, coreutils), not `/`. The deployed system, the rest of `/nix/store`, `/etc`, `/home` and other scratch trees are absent.
+- `node` is a harness shim. A fixture (`scripts/test-*.cjs`) passes only with exit 0 **and** a per-run nonce marker. The harness reads the nonce and closes its descriptor before any fixture code runs, and prints the marker only after the fixture's last statement returns. So an early `process.exit`, a swallowed exception or a crash fails.
+- The harness also freezes `assert`, and every function's inherited `constructor` throws, which closes the `f.constructor("return process")()` escape.
+- Residual risk: node `vm` is not a security boundary. A new escape could still subvert a fixture in-process, but it can no longer write the answer, see a solution outside the tool closure, or exit early unnoticed. Fixtures that run candidate code in a separate process are the next step.
+
+Controls, which `tests/test_qualification.py` also runs:
 
 - the reference passes 17/17;
 - take-ours (the unmodified Named Planes stack) fails;
 - take-theirs (#196 alone) fails;
-- an empty answer (the unresolved start) fails.
+- an empty answer (the unresolved start) fails;
+- the reviewer's escape payload on a take-ours answer fails.
 
 Known gaps:
 
