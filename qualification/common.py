@@ -5,6 +5,7 @@ read-only root, hidden home and a private scratch tree. Corpus data and results 
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -17,6 +18,10 @@ import tempfile
 STATE = Path(os.environ.get("HAMLIFE_QUAL_STATE", Path.home() / ".local/state/hamlife/qualification"))
 CORPUS = STATE / "corpus-v1"
 RESULTS = STATE / "results-v1"
+# Held-out evaluation cases live outside every sandbox (bwrap mounts a tmpfs over /home and /tmp).
+HELDOUT = Path(os.environ.get("HAMLIFE_HELDOUT", Path.home() / ".local/state/hamlife/corpus-staging-v1"))
+MANIFEST = Path(__file__).with_name("corpus-v1.manifest.json")
+SPLITS = ("visible", "heldout")  # visible: fix is in repository history; heldout: evaluation only, never shown
 PROJECTS = Path.home() / "Projects"
 REPOS = ("hamLife", "hamYak", "hamSteam", "hamComp", "hamCade", "hamComp-ui", "hamFence", "hamGwen", "hamology", "hamSidian", "hamTunes")  # unittest repos; hamLLM is the subject, held out of v1
 BWRAP = shutil.which("bwrap") or "bwrap"
@@ -74,5 +79,35 @@ def scratch(prefix="qual-"):
     return Path(tempfile.mkdtemp(prefix=prefix, dir=os.environ.get("QUAL_TMP")))
 
 
-def load_tasks():
-    return json.loads((CORPUS / "tasks.json").read_text())
+def sha256(data):
+    return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()
+
+
+def record_hash(task):
+    """Canonical hash of a mined task record (key order and whitespace independent)."""
+    return sha256(json.dumps(task, sort_keys=True, separators=(",", ":")))
+
+
+def manifest():
+    return json.loads(MANIFEST.read_text())
+
+
+def split_of(task_id):
+    for e in manifest()["tasks"]:
+        if e["id"] == task_id:
+            return e["split"]
+    raise KeyError("task %r is not in the corpus manifest" % task_id)
+
+
+def load_tasks(verify=True):
+    """The visible mined tasks, each checked against the committed manifest (a changed corpus is refused)."""
+    tasks = json.loads((CORPUS / "tasks.json").read_text())
+    if verify:
+        want = {e["id"]: e for e in manifest()["tasks"] if e["split"] == "visible"}
+        if sorted(want) != sorted(t["id"] for t in tasks):
+            raise ValueError("the mined corpus does not hold exactly the manifest's visible tasks")
+        for t in tasks:
+            e = want.get(t["id"])
+            if e is None or e["split"] != "visible" or e.get("sha256") != record_hash(t):
+                raise ValueError("mined task %s does not match the corpus manifest" % t["id"])
+    return tasks

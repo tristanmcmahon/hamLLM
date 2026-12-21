@@ -1,6 +1,7 @@
 """Run models over the validated corpus. Resumable, idle-gated, one GPU job at a time.
 
     python3 -m qualification.run --models qwen2.5-coder:14b gemma4:12b --kinds diagnose repair testgen --limit 20
+    python3 -m qualification.run --models qwen3.6:27b --split heldout --run heldout-v1
 """
 from __future__ import annotations
 
@@ -12,10 +13,11 @@ import time
 import urllib.request
 
 from .common import RESULTS, load_tasks
-from . import tasks as T
+from . import importer, tasks as T
 
 OLLAMA = "http://localhost:11434/api/generate"
 NUM_CTX, NUM_PREDICT, CALL_TIMEOUT = 16384, 6000, 900
+SCRIPTED_CTX, SCRIPTED_PREDICT = 65536, 24000  # a whole-file merge answer is as long as its conflicted files
 
 
 def idle():
@@ -35,9 +37,9 @@ def wait_idle(log):
         waited += 30
 
 
-def ask(model, text):
+def ask(model, text, num_ctx=NUM_CTX, num_predict=NUM_PREDICT):
     body = json.dumps({"model": model, "prompt": text, "stream": False, "keep_alive": "5m",
-                       "options": {"temperature": 0, "num_ctx": NUM_CTX, "num_predict": NUM_PREDICT}}).encode()
+                       "options": {"temperature": 0, "num_ctx": num_ctx, "num_predict": num_predict}}).encode()
     t = time.time()
     r = json.load(urllib.request.urlopen(urllib.request.Request(OLLAMA, body, {"Content-Type": "application/json"}),
                                          timeout=CALL_TIMEOUT))
@@ -60,7 +62,11 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--run", default="main")
     ap.add_argument("--mode", choices=("behaviour", "all"), default="all")
+    ap.add_argument("--split", choices=("visible", "heldout"), default="visible",
+                    help="heldout runs the evaluation-only cases with their own verifiers (kind 'scripted')")
     a = ap.parse_args()
+    if "scripted" in a.kinds and a.split != "heldout":
+        ap.error("kind 'scripted' exists only for --split heldout")
     RESULTS.mkdir(parents=True, exist_ok=True)
     out = RESULTS / ("%s.jsonl" % a.run)
     done = set()
@@ -68,7 +74,10 @@ def main():
         for line in out.read_text().splitlines():
             r = json.loads(line)
             done.add((r["model"], r["task"], r["kind"]))
-    tasks = load_tasks()
+    if a.split == "heldout":
+        tasks, a.kinds = [importer.task(i) for i in importer.heldout_ids()], ["scripted"]
+    else:
+        tasks = load_tasks()
     if a.mode == "behaviour":
         tasks = [t for t in tasks if t["failure_mode"] == "behaviour"]
     if a.limit:
@@ -90,7 +99,7 @@ def main():
                     else:
                         wait_idle(log)
                         try:
-                            r = ask(model, text)
+                            r = ask(model, text, *((SCRIPTED_CTX, SCRIPTED_PREDICT) if kind == "scripted" else ()))
                         except Exception as exc:
                             rec.update(error="model call failed: %s" % str(exc)[:80])
                             wait_idle(log)

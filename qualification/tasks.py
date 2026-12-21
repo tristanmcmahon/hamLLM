@@ -1,13 +1,17 @@
-"""Task prompts and scorers: diagnose, repair, testgen. The fix diff is never shown to a model."""
+"""Task prompts and scorers: diagnose, repair, testgen, and scripted (held-out cases scored by their own verifier).
+
+The fix diff is never shown to a model; a held-out case's reference and verifier are never shown either."""
 from __future__ import annotations
 
 import json
 import re
 import shutil
 
+from . import importer
 from .common import PROJECTS, materialize, modules_of, sandbox_run, scratch, show, test_argv
 
 MAX_PROMPT_CHARS = 48000
+MAX_SCRIPTED_PROMPT_CHARS = 128000  # a held-out merge shows whole conflicted files; run.py widens the context to fit
 DIAG_LIST_LIMIT = 200
 
 
@@ -37,6 +41,8 @@ def _tree(w):
 
 def prompt(task, kind):
     """Return (prompt text or None if the task does not fit, scratch dir to reuse for scoring or None)."""
+    if task.get("type") == "scripted":
+        return _scripted_prompt(task)
     repo = PROJECTS / task["repo"]
     w = _prepared(task)
     try:
@@ -76,6 +82,38 @@ def prompt(task, kind):
         raise
 
 
+def _scripted_prompt(task):
+    w = scratch()
+    try:
+        importer.prepare(task["id"], w)
+        files = "\n\n".join("=== CONFLICTED FILE: %s ===\n%s\n=== END ===" % (f, _read(w, f)) for f in task["editable"])
+        text = ("Repository %s. Task: %s\nThe merge stopped with conflicts in the files below, shown in full with git "
+                "conflict markers. Resolve every conflict so that BOTH sides' behaviour is kept, and fix anything the "
+                "textual merge broke. Only these files may change. Reply with the complete resolved content of each "
+                "file you change, in this exact format:\n=== FILE: path/to/file ===\n<entire file>\n=== END FILE ===\n\n%s\n"
+                % (task["repo"], task["statement"], files))
+        importer.assert_public(task["id"], text)
+        return (text if len(text) <= MAX_SCRIPTED_PROMPT_CHARS else None), w
+    except BaseException:
+        shutil.rmtree(w, ignore_errors=True)
+        raise
+
+
+FILE_BLOCK = re.compile(r"^=== FILE: (\S+) ===\n(.*?)\n?^=== END FILE ===$", re.S | re.M)
+
+
+def apply_files(w, task, answer):
+    blocks = FILE_BLOCK.findall(answer)
+    if not blocks:
+        return "no file blocks"
+    for path, _ in blocks:
+        if path not in task["editable"]:
+            return "edit outside allowed paths: %s" % path
+    for path, body in blocks:
+        (w / path).write_text(body + "\n")
+    return None
+
+
 BLOCK = re.compile(r"FILE:\s*(\S+)\s*\n<<<<<<< SEARCH\n(.*?)\n?=======\n(.*?)\n?>>>>>>> REPLACE", re.S)
 
 
@@ -101,6 +139,12 @@ def apply_edits(w, task, answer):
 
 def score(task, kind, answer, w):
     """Return (passed: bool, reason: str). ``w`` is the prepared tree from prompt(); it is consumed."""
+    if task.get("type") == "scripted":
+        err = apply_files(w, task, answer)
+        if err:
+            return False, err
+        ok, good, bad, _ = importer.verify(task["id"], w)
+        return ok, "verifier passes" if ok else "verifier: %d of %d checks fail" % (bad, good + bad)
     mods = modules_of(task["tests"])
     if kind == "diagnose":
         try:
