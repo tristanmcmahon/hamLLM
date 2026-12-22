@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 
 STATE = Path(os.environ.get("HAMLIFE_QUAL_STATE", Path.home() / ".local/state/hamlife/qualification"))
 CORPUS = STATE / "corpus-v1"
@@ -26,6 +27,17 @@ PROJECTS = Path.home() / "Projects"
 REPOS = ("hamLife", "hamYak", "hamSteam", "hamComp", "hamCade", "hamComp-ui", "hamFence", "hamGwen", "hamology", "hamSidian", "hamTunes")  # unittest repos; hamLLM is the subject, held out of v1
 BWRAP = shutil.which("bwrap") or "bwrap"
 TEST_TIMEOUT = 120
+
+# Resource limits for everything sandbox_run starts (hamLLM#28). This host is also the owner's GPU and gaming
+# machine, so they are deliberately tight: a runaway test or model-written solution fails instead of starving the host.
+LIMIT_AS = 4 << 30          # address space per process, bytes (prlimit --as)
+LIMIT_CPU_GRACE = 10        # CPU seconds per process = the wall-time timeout plus this (prlimit --cpu)
+LIMIT_NPROC = 256           # processes inside the sandbox (set inside its user namespace; see sandbox_run)
+LIMIT_NOFILE = 1024         # open file descriptors per process (prlimit --nofile)
+LIMIT_FSIZE = 256 << 20     # largest file a process may write, bytes (prlimit --fsize)
+NICE = 10                   # scheduling niceness, so interactive and game workloads win the CPU
+OUTPUT_CAP = 1 << 20        # bytes kept of each of stdout and stderr; the rest is counted and dropped
+OUTPUT_TAIL = 6000          # characters of combined output returned (unchanged from before the limits)
 
 
 def git(repo, *args, check=True, text=True):
@@ -51,25 +63,88 @@ def show(repo, commit, path):
     return r.stdout if r.returncode == 0 else None
 
 
+def _limits(timeout):
+    """The prlimit argv that wraps bwrap. RLIMIT_NPROC is not here: it counts every process the user owns, so on a
+    desktop the bwrap clone itself would fail; sandbox_run sets it inside the sandbox's user namespace instead."""
+    prlimit = shutil.which("prlimit")
+    if not prlimit:
+        raise RuntimeError("prlimit (util-linux) is not installed; the qualification sandbox will not run unbounded")
+    nice = shutil.which("nice")
+    if not nice:
+        raise RuntimeError("nice (coreutils) is not installed; the qualification sandbox only runs at lowered priority")
+    return [prlimit, "--as=%d" % LIMIT_AS, "--cpu=%d" % (int(timeout) + LIMIT_CPU_GRACE), "--nofile=%d" % LIMIT_NOFILE,
+            "--fsize=%d" % LIMIT_FSIZE, "--", nice, "-n", str(NICE)]
+
+
+def _drain(stream, cap, out):
+    """Read ``stream`` to EOF keeping at most ``cap`` bytes; out = [kept bytes, dropped byte count]."""
+    kept, dropped = bytearray(), 0
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            room = cap - len(kept)
+            if room > 0:
+                kept += chunk[:room]
+            dropped += max(0, len(chunk) - max(room, 0))
+    except (OSError, ValueError):
+        pass
+    out[:] = [bytes(kept), dropped]
+
+
+def _text(captured):
+    data, dropped = captured or [b"", 0]
+    text = data.decode(errors="replace")
+    return text + ("\n[truncated %d bytes]\n" % dropped if dropped else "")
+
+
 def sandbox_run(work, argv, timeout=TEST_TIMEOUT, *, roots=None, ro_work=False, extra=(), path=None):
     """Run argv with cwd ``work`` inside bwrap: no network, read-only system, writable only ``work``.
 
     ``roots``: bind only these paths (read-only) instead of all of /, e.g. the closure of the tools a verifier
     needs, so nothing else on the host (such as a deployed system's store paths) is visible. ``ro_work`` binds
     ``work`` read-only. ``extra``: (source, dest) pairs bound read-only. ``path``: PATH inside the sandbox.
+
+    Everything runs under the module's resource limits, at lowered priority, for at most ``timeout`` seconds of wall
+    time, and at most OUTPUT_CAP bytes of each output stream are kept. Returns (exit code, output tail); a timeout is
+    (124, "timeout").
     """
+    limits = _limits(timeout)
+    bash = os.path.realpath(shutil.which("bash") or "/bin/bash")
+    if roots is not None and not any(bash.startswith(r.rstrip("/") + "/") for r in roots):
+        raise RuntimeError("bash (which applies the in-sandbox process limit) is not inside the sandbox roots")
     system = ["--ro-bind", "/", "/"] if roots is None else [a for r in roots for a in ("--ro-bind", r, r)]
     binds = [a for src, dest in extra for a in ("--ro-bind", str(src), dest)]
-    cmd = [BWRAP, "--unshare-all", "--die-with-parent", "--new-session", *system,
+    cmd = [*limits, BWRAP, "--unshare-all", "--die-with-parent", "--new-session", *system,
            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/home", "--tmpfs", "/tmp", "--tmpfs", "/run/user",
            "--ro-bind" if ro_work else "--bind", str(work), str(work), *binds, "--chdir", str(work), "--clearenv",
            "--setenv", "PATH", path or os.environ.get("PATH", "/run/current-system/sw/bin"), "--setenv", "HOME", "/tmp",
-           "--setenv", "PYTHONDONTWRITEBYTECODE", "1", *argv]
+           "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+           bash, "-c", 'ulimit -u %d && exec "$@"' % LIMIT_NPROC, "qual-sandbox", *argv]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    captured = [[], []]
+    readers = [threading.Thread(target=_drain, args=(s, OUTPUT_CAP, c), daemon=True)
+               for s, c in ((proc.stdout, captured[0]), (proc.stderr, captured[1]))]
+    for t in readers:
+        t.start()
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace")
-        return r.returncode, (r.stdout + r.stderr)[-6000:]
+        code = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        proc.kill()  # --die-with-parent and the PID namespace take everything inside down with bwrap
+        proc.wait()
+        code = None
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    for t in readers:
+        t.join(5)
+    for s in (proc.stdout, proc.stderr):
+        s.close()
+    if code is None:
         return 124, "timeout"
+    return code, (_text(captured[0]) + _text(captured[1]))[-OUTPUT_TAIL:]
 
 
 def test_argv(modules):
