@@ -4,6 +4,8 @@ The fix diff is never shown to a model; a held-out case's reference and verifier
 from __future__ import annotations
 
 import json
+import os
+import posixpath
 import re
 import shutil
 
@@ -99,6 +101,41 @@ def _scripted_prompt(task):
         raise
 
 
+PROTECTED_DIRS = ("tests",)  # a candidate may never edit the tests that judge it
+PROTECTED_NAMES = ("conftest.py", "sitecustomize.py", "usercustomize.py")  # run by test runners/startup at any depth
+
+
+def normalise(path):
+    """A candidate's path as a clean relative path (``./a//b`` -> ``a/b``), or None if it is absolute, empty,
+    climbs with ``..`` anywhere, or names the tree itself."""
+    path = path.strip().strip("`")
+    if not path or "\0" in path or path.startswith("/") or ".." in path.split("/"):
+        return None
+    rel = posixpath.normpath(path)
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return None if rel in ("", ".") or rel.startswith("/") else rel
+
+
+def is_protected(rel):
+    parts = rel.split("/")
+    return parts[0] in PROTECTED_DIRS or parts[-1] in PROTECTED_NAMES
+
+
+def _target(w, rel):
+    """``w / rel`` if writing there stays inside ``w``: no existing component may be a symlink (a tree from an
+    untrusted source could hold one pointing anywhere, including /proc/self/root), and the result must resolve inside."""
+    root = os.path.realpath(w)
+    cur = root
+    for part in rel.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return None
+    if os.path.commonpath([root, os.path.realpath(cur)]) != root:
+        return None
+    return w / rel
+
+
 FILE_BLOCK = re.compile(r"^=== FILE: (\S+) ===\n(.*?)\n?^=== END FILE ===$", re.S | re.M)
 
 
@@ -106,11 +143,16 @@ def apply_files(w, task, answer):
     blocks = FILE_BLOCK.findall(answer)
     if not blocks:
         return "no file blocks"
-    for path, _ in blocks:
-        if path not in task["editable"]:
-            return "edit outside allowed paths: %s" % path
+    editable = {normalise(e) for e in task["editable"]} - {None}
+    targets = []
     for path, body in blocks:
-        (w / path).write_text(body + "\n")
+        rel = normalise(path)
+        f = _target(w, rel) if rel in editable else None
+        if f is None:
+            return "edit outside allowed paths: %s" % path
+        targets.append((f, body))
+    for f, body in targets:
+        f.write_text(body + "\n")
     return None
 
 
@@ -121,18 +163,21 @@ def apply_edits(w, task, answer):
     edits = BLOCK.findall(answer)
     if not edits:
         return "no edit blocks"
-    for path, old, new in edits:
-        path = path.strip().strip("`")
-        if path.startswith(("/", "..")) or ".." in path.split("/") or path.startswith("tests/"):
-            return "edit outside allowed paths: %s" % path
-        f = w / path
+    checked = []
+    for path, old, new in edits:  # every path is checked before any file is written
+        rel = normalise(path)
+        f = _target(w, rel) if rel is not None and not is_protected(rel) else None
+        if f is None:
+            return "edit outside allowed paths: %s" % path.strip()
+        checked.append((rel, f, old, new))
+    for rel, f, old, new in checked:
         cur = f.read_text(errors="replace") if f.is_file() else ""
         if old.strip() == "" and not f.exists():
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(new + "\n")
             continue
         if cur.count(old) != 1:
-            return "search block matches %d times in %s" % (cur.count(old), path)
+            return "search block matches %d times in %s" % (cur.count(old), rel)
         f.write_text(cur.replace(old, new, 1))
     return None
 

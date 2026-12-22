@@ -38,6 +38,9 @@ LIMIT_FSIZE = 256 << 20     # largest file a process may write, bytes (prlimit -
 NICE = 10                   # scheduling niceness, so interactive and game workloads win the CPU
 OUTPUT_CAP = 1 << 20        # bytes kept of each of stdout and stderr; the rest is counted and dropped
 OUTPUT_TAIL = 6000          # characters of combined output returned (unchanged from before the limits)
+# Host paths hidden behind an empty tmpfs (hamLLM#29): home directories, scratch space, runtime state (sockets,
+# credentials, keys), mounted disks and leftover world-writable scratch. Masks for paths the host lacks are skipped.
+MASKED = ("/home", "/tmp", "/run", "/mnt", "/media", "/srv", "/var/tmp")
 
 
 def git(repo, *args, check=True, text=True):
@@ -115,9 +118,12 @@ def sandbox_run(work, argv, timeout=TEST_TIMEOUT, *, roots=None, ro_work=False, 
     if roots is not None and not any(bash.startswith(r.rstrip("/") + "/") for r in roots):
         raise RuntimeError("bash (which applies the in-sandbox process limit) is not inside the sandbox roots")
     system = ["--ro-bind", "/", "/"] if roots is None else [a for r in roots for a in ("--ro-bind", r, r)]
+    masks = [a for m in MASKED if roots is not None or os.path.lexists(m) for a in ("--tmpfs", m)]
+    if roots is None and os.path.islink("/run/current-system"):  # NixOS: keep the system profile on PATH under /run
+        masks += ["--symlink", os.readlink("/run/current-system"), "/run/current-system"]
     binds = [a for src, dest in extra for a in ("--ro-bind", str(src), dest)]
     cmd = [*limits, BWRAP, "--unshare-all", "--die-with-parent", "--new-session", *system,
-           "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/home", "--tmpfs", "/tmp", "--tmpfs", "/run/user",
+           "--dev", "/dev", "--proc", "/proc", *masks,
            "--ro-bind" if ro_work else "--bind", str(work), str(work), *binds, "--chdir", str(work), "--clearenv",
            "--setenv", "PATH", path or os.environ.get("PATH", "/run/current-system/sw/bin"), "--setenv", "HOME", "/tmp",
            "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
