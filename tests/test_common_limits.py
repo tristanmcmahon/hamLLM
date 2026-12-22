@@ -5,6 +5,7 @@ import subprocess
 import unittest
 from unittest import mock
 
+from tests import _ceiling  # noqa: F401  (outer memory ceiling; see tests/_ceiling.py)
 from qualification import common
 
 
@@ -78,7 +79,9 @@ class Limits(unittest.TestCase):
 
     def test_missing_prlimit_is_an_error_not_an_unbounded_run(self):
         with mock.patch.object(common.shutil, "which", return_value=None), \
-                mock.patch.object(common.subprocess, "Popen") as popen:
+                mock.patch.object(common.subprocess, "Popen", side_effect=AssertionError("unbounded Popen")) as popen:
+            # side_effect, not a bare MagicMock: if the guard is broken, a MagicMock "process" has streams that never
+            # reach EOF and sandbox_run's drain threads grow without bound (the 2026-12-22 global OOM on Helix).
             with self.assertRaisesRegex(RuntimeError, "prlimit"):
                 common.sandbox_run("/tmp/w", ["true"])
             popen.assert_not_called()

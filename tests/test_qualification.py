@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tests import _ceiling  # noqa: F401  (outer memory ceiling; see tests/_ceiling.py)
 from qualification import common, importer, tasks as T
 
 TASKS = common.load_tasks() if (common.CORPUS / "tasks.json").exists() else []

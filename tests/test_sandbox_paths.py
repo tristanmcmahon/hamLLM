@@ -4,6 +4,7 @@ import shutil
 import unittest
 from unittest import mock
 
+from tests import _ceiling  # noqa: F401  (outer memory ceiling; see tests/_ceiling.py)
 from qualification import common, tasks as T
 
 
