@@ -1,6 +1,8 @@
 """Shared fixture: a real local fake Ollama socket server."""
 import pytest
 
+from tests import _ceiling  # noqa: F401  (outer memory ceiling; see tests/_ceiling.py)
+
 from test_bounded_streaming import Fake
 
 

@@ -4,8 +4,11 @@ The fix diff is never shown to a model; a held-out case's reference and verifier
 from __future__ import annotations
 
 import json
+import os
+import posixpath
 import re
 import shutil
+import sys
 
 from . import importer
 from .common import PROJECTS, materialize, modules_of, sandbox_run, scratch, show, test_argv
@@ -99,6 +102,60 @@ def _scripted_prompt(task):
         raise
 
 
+PROTECTED_DIRS = ("tests",)  # a candidate may never edit the tests that judge it
+PROTECTED_NAMES = ("conftest.py", "sitecustomize.py", "usercustomize.py")  # run by test runners/startup at any depth
+
+
+def normalise(path):
+    """A candidate's path as a clean relative path (``./a//b`` -> ``a/b``), or None if it is absolute, empty,
+    climbs with ``..`` anywhere, or names the tree itself."""
+    path = path.strip().strip("`")
+    if not path or "\0" in path or path.startswith("/") or ".." in path.split("/"):
+        return None
+    rel = posixpath.normpath(path)  # also drops a leading ./
+    return None if rel in ("", ".") or rel.startswith("/") else rel
+
+
+# Top-level modules a candidate may not define: the standard library (which includes the unittest runner) and
+# Python's startup hooks. common.RUNNER already resolves the stdlib first; this refuses the attempt outright.
+SHADOWED = frozenset(sys.stdlib_module_names) | {"sitecustomize", "usercustomize", "__main__"}
+IMPORT_ROOTS = ("", "src/")  # directories a project or its tests put on sys.path
+
+
+def shadows(w, rel):
+    """True if writing ``rel`` would define an importable module named like a stdlib or runner module: a module file
+    (``json.py``) or a regular package (``unittest/__init__.py``, or any file in a package that already has one) at
+    an import root. A directory without __init__.py is only a namespace portion, which never wins over the stdlib."""
+    for root in IMPORT_ROOTS:
+        if not rel.startswith(root):
+            continue
+        parts = rel[len(root):].split("/")
+        if parts[0].split(".")[0] not in SHADOWED:
+            continue
+        if len(parts) == 1 or parts[1] in ("__init__.py", "__main__.py") or (w / root / parts[0] / "__init__.py").exists():
+            return True
+    return False
+
+
+def is_protected(rel):
+    parts = rel.split("/")
+    return parts[0] in PROTECTED_DIRS or parts[-1] in PROTECTED_NAMES
+
+
+def _target(w, rel):
+    """``w / rel`` if writing there stays inside ``w``: no existing component may be a symlink (a tree from an
+    untrusted source could hold one pointing anywhere, including /proc/self/root), and the result must resolve inside."""
+    root = os.path.realpath(w)
+    cur = root
+    for part in rel.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return None
+    if os.path.commonpath([root, os.path.realpath(cur)]) != root:
+        return None
+    return w / rel
+
+
 FILE_BLOCK = re.compile(r"^=== FILE: (\S+) ===\n(.*?)\n?^=== END FILE ===$", re.S | re.M)
 
 
@@ -106,11 +163,16 @@ def apply_files(w, task, answer):
     blocks = FILE_BLOCK.findall(answer)
     if not blocks:
         return "no file blocks"
-    for path, _ in blocks:
-        if path not in task["editable"]:
-            return "edit outside allowed paths: %s" % path
+    editable = {normalise(e) for e in task["editable"]} - {None}
+    targets = []
     for path, body in blocks:
-        (w / path).write_text(body + "\n")
+        rel = normalise(path)
+        f = _target(w, rel) if rel in editable else None
+        if f is None:
+            return "edit outside allowed paths: %s" % path
+        targets.append((f, body))
+    for f, body in targets:
+        f.write_text(body + "\n")
     return None
 
 
@@ -121,18 +183,21 @@ def apply_edits(w, task, answer):
     edits = BLOCK.findall(answer)
     if not edits:
         return "no edit blocks"
-    for path, old, new in edits:
-        path = path.strip().strip("`")
-        if path.startswith(("/", "..")) or ".." in path.split("/") or path.startswith("tests/"):
-            return "edit outside allowed paths: %s" % path
-        f = w / path
+    checked = []
+    for path, old, new in edits:  # every path is checked before any file is written
+        rel = normalise(path)
+        f = _target(w, rel) if rel is not None and not is_protected(rel) and not shadows(w, rel) else None
+        if f is None:
+            return "edit outside allowed paths: %s" % path.strip()
+        checked.append((rel, f, old, new))
+    for rel, f, old, new in checked:
         cur = f.read_text(errors="replace") if f.is_file() else ""
         if old.strip() == "" and not f.exists():
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(new + "\n")
             continue
         if cur.count(old) != 1:
-            return "search block matches %d times in %s" % (cur.count(old), path)
+            return "search block matches %d times in %s" % (cur.count(old), rel)
         f.write_text(cur.replace(old, new, 1))
     return None
 
