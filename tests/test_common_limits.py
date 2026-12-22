@@ -162,6 +162,9 @@ class LiveLimits(unittest.TestCase):
             code, out = common.sandbox_run(self.w, ["ionice"], timeout=20)
             self.assertIn("idle", out)
 
+    @unittest.skipUnless(os.environ.get("HAMLLM_LIVE_OOM") == "1",
+                         "deliberately triggers a (scope-confined) kernel OOM kill, which raises a desktop warning; "
+                         "set HAMLLM_LIVE_OOM=1 to run it")
     def test_memory_is_bounded_for_the_whole_sandbox(self):
         """Two processes, each under --as, together exceed the scope's MemoryMax (lowered here) and are killed."""
         hog = ("import os,time\nos.fork()\nb = bytearray(200 << 20)\nfor i in range(0, len(b), 4096): b[i] = 1\n"
