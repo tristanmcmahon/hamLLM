@@ -8,6 +8,7 @@ import os
 import posixpath
 import re
 import shutil
+import sys
 
 from . import importer
 from .common import PROJECTS, materialize, modules_of, sandbox_run, scratch, show, test_argv
@@ -111,10 +112,29 @@ def normalise(path):
     path = path.strip().strip("`")
     if not path or "\0" in path or path.startswith("/") or ".." in path.split("/"):
         return None
-    rel = posixpath.normpath(path)
-    while rel.startswith("./"):
-        rel = rel[2:]
+    rel = posixpath.normpath(path)  # also drops a leading ./
     return None if rel in ("", ".") or rel.startswith("/") else rel
+
+
+# Top-level modules a candidate may not define: the standard library (which includes the unittest runner) and
+# Python's startup hooks. common.RUNNER already resolves the stdlib first; this refuses the attempt outright.
+SHADOWED = frozenset(sys.stdlib_module_names) | {"sitecustomize", "usercustomize", "__main__"}
+IMPORT_ROOTS = ("", "src/")  # directories a project or its tests put on sys.path
+
+
+def shadows(w, rel):
+    """True if writing ``rel`` would define an importable module named like a stdlib or runner module: a module file
+    (``json.py``) or a regular package (``unittest/__init__.py``, or any file in a package that already has one) at
+    an import root. A directory without __init__.py is only a namespace portion, which never wins over the stdlib."""
+    for root in IMPORT_ROOTS:
+        if not rel.startswith(root):
+            continue
+        parts = rel[len(root):].split("/")
+        if parts[0].split(".")[0] not in SHADOWED:
+            continue
+        if len(parts) == 1 or parts[1] in ("__init__.py", "__main__.py") or (w / root / parts[0] / "__init__.py").exists():
+            return True
+    return False
 
 
 def is_protected(rel):
@@ -166,7 +186,7 @@ def apply_edits(w, task, answer):
     checked = []
     for path, old, new in edits:  # every path is checked before any file is written
         rel = normalise(path)
-        f = _target(w, rel) if rel is not None and not is_protected(rel) else None
+        f = _target(w, rel) if rel is not None and not is_protected(rel) and not shadows(w, rel) else None
         if f is None:
             return "edit outside allowed paths: %s" % path.strip()
         checked.append((rel, f, old, new))
